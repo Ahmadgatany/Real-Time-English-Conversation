@@ -102,6 +102,21 @@ python benchmarks/latency/ab_analysis/analyze_ab_experiments.py "C:\path\to\pair
 
 By default, output is written to `benchmarks/latency/ab_analysis/output/`. Choose another destination with `--output-dir`. The report covers time to first text, first browser audio, playback start, and playback completion. It validates model, transport, session metadata, and turn counts; it pairs turns by array position because exports do not contain prompt text or prompt IDs. Read the generated validation report before drawing conclusions from a comparison.
 
+### Current A/B results
+
+The current report compares three experiment pairs (30 turns per mode). The table shows mean latency across the measured turns and the average of the three per-session paired improvements; positive percentages favor Incremental.
+
+| Metric | Buffered mean | Incremental mean | Mean session improvement |
+| --- | ---: | ---: | ---: |
+| Time to first text (TTFT) | 954 ms | 901 ms | 6.24% |
+| First audio in browser | 8,414 ms | 902 ms | 89.12% |
+| Playback start | 8,569 ms | 983 ms | 88.38% |
+| Playback complete | 15,954 ms | 8,102 ms | 48.93% |
+
+Incremental output shows a large first-audio and playback-start advantage in these captures. TTFT is less conclusive: one Incremental turn took 4,869 ms, compared with 741 ms and 967 ms on its neighboring turns. That observation materially affects the average paired-turn percentage. The three-session TTFT comparison favors Incremental overall, but one session slightly favors Buffered, so the small TTFT difference is sensitive to individual turns.
+
+Treat these results as directional evidence, not a controlled performance guarantee. The exports validate the paired metadata and contain 30 measurements per mode, but they do not include prompt text or IDs, so prompt equivalence cannot be confirmed. The Buffered and Incremental captures for Experiment 2 were collected on different dates. The audit discusses the outlier and aggregation choices in detail: [A/B results report](benchmarks/latency/ab_analysis/output/ab_analysis_report.md) and [results audit](benchmarks/latency/ab_analysis/output/ab_analysis_audit.md).
+
 ## Development checks
 
 Run the backend tests from `backend/`:
