@@ -1,64 +1,62 @@
 # Real-Time English Conversation
 
-A scalable workspace for an AI English speaking platform with general conversation and future IELTS speaking simulation modes.
+An AI-powered English speaking practice app with live voice conversations, IELTS Speaking practice, AI-generated feedback, and a coach practice loop. The repository contains a Next.js frontend, a FastAPI backend, and a set of latency benchmarks for comparing realtime audio delivery modes.
 
-## Workspace
+## What you can do
 
-- `frontend/`: Next.js web application.
-- `backend/`: FastAPI service and backend domain modules.
-- `shared/`: Cross-application configuration and API contracts.
-- `tests/`: Cross-cutting and integration test areas.
-- `docs/`: Product and architecture documentation.
-- `infrastructure/`: Local and deployment infrastructure definitions.
+- Create an account and practice a free conversation or choose a suggested topic.
+- Speak and listen in realtime. The browser streams microphone audio to the backend over WebSocket; the backend connects to Gemini Live and keeps provider credentials server-side.
+- Take a timed IELTS Speaking exam with Parts 1, 2, and 3.
+- Review an AI-generated IELTS estimate, get targeted exercises, and track practice trends. Estimates are for practice only and are not official IELTS scores. Phoneme-level pronunciation analysis is not configured, so pronunciation feedback is limited.
+- Review conversation history and account preferences.
+- Inspect per-turn voice latency and download a JSON benchmark export from a conversation.
 
-## Phase 3: General Conversation Product
+## Project layout
 
-Phase 3 adds authenticated accounts, persistent general conversation history, topic selection, profiles, settings, summaries, feedback, and the existing realtime voice engine. IELTS, scoring, advanced pronunciation evaluation, and progress tracking remain deferred.
+| Path | Purpose |
+| --- | --- |
+| `frontend/` | Next.js application, conversation UI, microphone capture, audio playback, and browser tests |
+| `backend/` | FastAPI API, authentication, persistence, realtime audio bridge, IELTS evaluation, and practice services |
+| `shared/` | Reserved for cross-application configuration and API contracts |
+| `tests/` | Cross-cutting test documentation and contract test area |
+| `benchmarks/latency/` | Baseline, curated experiment captures, and analysis tools for realtime latency |
+| `docs/` | Product phases and architecture notes |
+| `infrastructure/` | Local Redis Compose definition and deployment/observability notes |
 
-### Requirements
+## Requirements
 
 - Python 3.11 or newer
-- Node.js 20.9 or newer
-- An API key for the configured speech and language provider
-- A browser that supports `MediaRecorder`, Web Audio, and microphone permissions
+- Node.js 20.9 or newer and npm
+- A Gemini API key for AI and voice features
+- A modern browser with microphone permissions, `MediaRecorder`, and Web Audio support
+- Redis is optional for local development; the backend reports when it is unavailable
 
-### Backend
+## Run locally
 
-From the repository root, create and activate a virtual environment:
+### 1. Configure and start the backend
+
+From the repository root, run these PowerShell commands:
 
 ```powershell
 cd backend
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-Copy-Item .env.example .env -Force
+Copy-Item .env.example .env
 ```
 
-The commands use the virtual environment's Python directly, so PowerShell script execution policy does not affect setup. Activation is optional; if you prefer it, run `\.venv\Scripts\Activate.ps1` and then use `python` and `uvicorn` normally.
+Edit `backend/.env` and set `GEMINI_API_KEY`. The example configures SQLite for local persistence. The database schema is initialized when the API starts; to initialize it explicitly, run `.\.venv\Scripts\python.exe scripts/migrate.py` from `backend/`.
 
-Put the provider key in `backend/.env` as `GEMINI_API_KEY=...`. The backend reads the other provider, model, CORS, and audio-size settings from the same file. `.env` is ignored by git.
-
-Phase 3 also uses these backend variables:
-
-```env
-DATABASE_URL=sqlite+aiosqlite:///./conversation.db
-REDIS_URL=redis://localhost:6379/0
-JWT_SECRET=replace-with-a-long-random-secret
-ACCESS_TOKEN_MINUTES=10080
-```
-
-SQLite is the default local database. The schema is bootstrapped automatically at startup or explicitly with `python scripts/migrate.py` from `backend`. Redis is optional for local development and is used as an extension point for temporary realtime state; start it with `docker compose -f ..\infrastructure\docker\docker-compose.yml up -d` from the `backend` directory.
-
-Start the API from the `backend` directory:
+Start the API:
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000 --env-file .env
 ```
 
-The health endpoint is available at `http://localhost:8000/health`.
+The API health endpoint is `http://localhost:8000/health`; interactive API docs are at `http://localhost:8000/docs`.
 
-### Frontend
+### 2. Configure and start the frontend
 
-In a second terminal:
+In a second terminal, from the repository root:
 
 ```powershell
 cd frontend
@@ -67,70 +65,64 @@ Copy-Item .env.example .env.local
 npm run dev
 ```
 
-Set `NEXT_PUBLIC_API_URL=http://localhost:8000` and `NEXT_PUBLIC_WS_URL=ws://localhost:8000/ws/conversation` in `frontend/.env.local`. Open `http://localhost:3000`, create an account, choose a topic or Free Conversation, and allow microphone access. The Home, Conversation, History, Profile, and Settings views are available after login.
+The frontend example points to the local API at `http://localhost:8000` and WebSocket at `ws://localhost:8000/ws/conversation`. Open `http://localhost:3000`, create an account, and allow microphone access.
 
-Set `NEXT_PUBLIC_WS_URL` in `frontend/.env.local` when the API is not running at `ws://localhost:8000/ws/conversation`.
+Each conversation turn is user-controlled: select **Speak** to record and **Finish & respond** when you are ready for the assistant. The microphone does not stop on silence or reopen automatically after a reply.
 
-Each turn is controlled manually: select **Speak** to begin recording, then select **Finish & respond** when you have completed your answer. Recording never stops because of silence, and the microphone does not reopen automatically after the assistant responds. Backend response behavior can be tuned with `MAX_RESPONSE_CHARS` and `RESPONSE_PAUSE_MS` in `backend/.env`.
+### Optional Redis
 
-### Checks
+Redis is not required for a local session. To start the included Redis service from the repository root:
 
 ```powershell
-cd backend
+docker compose -f infrastructure/docker/docker-compose.yml up -d
+```
+
+## Realtime audio modes
+
+General and coach-practice sessions use Gemini Live by default. Microphone PCM audio is sent incrementally. Set `AUDIO_TRANSPORT_MODE=buffered` in `backend/.env` to buffer assistant audio output for comparison; input audio remains incremental in both modes. If a Live connection fails, the backend can fall back to the legacy WebM, transcription, language-model, and text-to-speech pipeline.
+
+IELTS exam sessions currently use the deterministic legacy examiner flow. Its question counts and Part 2 timers can be configured with `IELTS_PART1_QUESTIONS`, `IELTS_PART3_QUESTIONS`, `IELTS_PREPARATION_SECONDS`, and `IELTS_LONG_TURN_SECONDS`.
+
+See [backend/.env.example](backend/.env.example) and [frontend/.env.example](frontend/.env.example) for the available settings. Keep real `.env` files and provider keys local; never put the Gemini key in a `NEXT_PUBLIC_` variable or commit it.
+
+## Latency benchmarks
+
+The benchmark collection is kept separate from ordinary app output:
+
+- `benchmarks/latency/baseline.json` stores the baseline.
+- `benchmarks/latency/experiments/` contains three curated Buffered/Incremental experiment pairs.
+- `benchmarks/latency/ab_analysis/analyze_ab_experiments.py` compares experiment folders and writes a Markdown report plus CSVs for turn-level results, session results, metric statistics, and validation issues.
+- `benchmarks/latency/runs/` is the destination for timestamped local captures and is gitignored. Review individual captures before publishing if they should become part of the curated evidence.
+
+The A/B analyzer expects one JSON export in each folder whose name ends with `Buffered` or `Incremental`. Point it at a directory containing those paired folders:
+
+```powershell
+python benchmarks/latency/ab_analysis/analyze_ab_experiments.py "C:\path\to\paired-experiments"
+```
+
+By default, output is written to `benchmarks/latency/ab_analysis/output/`. Choose another destination with `--output-dir`. The report covers time to first text, first browser audio, playback start, and playback completion. It validates model, transport, session metadata, and turn counts; it pairs turns by array position because exports do not contain prompt text or prompt IDs. Read the generated validation report before drawing conclusions from a comparison.
+
+## Development checks
+
+Run the backend tests from `backend/`:
+
+```powershell
 python -m pytest -q
-cd ..\frontend
+```
+
+Run the frontend type check and tests from `frontend/`:
+
+```powershell
 npm run lint
+npm test -- --run
+```
+
+To build the frontend for production:
+
+```powershell
 npm run build
 ```
 
-### Phase 3 checks
+## Deployment notes
 
-```powershell
-cd backend
-python scripts/migrate.py
-python -m pytest -q
-cd ..\frontend
-npm run lint
-npm run build
-```
-
-## Phase 4: IELTS Speaking Exam
-
-Phase 4 adds IELTS Speaking as a separate mode that reuses the Phase 3 realtime microphone, VAD, WebSocket, TTS, and transcript pipeline. Choose `IELTS Speaking exam` on the home screen to start the examiner flow:
-
-```text
-START -> INTRO -> PART_1 -> PART_2 -> PREPARATION -> LONG_TURN -> PART_3 -> FINISHED
-```
-
-The examiner is neutral and concise. Part 1 uses a controlled question sequence, Part 2 presents a cue card with preparation and long-turn timers, and Part 3 uses abstract follow-up questions with limited adaptation to the candidate's previous answer. The full transcript and exam metadata are stored on the conversation record for a future evaluation phase.
-
-Phase 4 does not calculate bands, score performance, evaluate pronunciation, or provide coaching. When the final response is delivered, the UI shows `Exam completed. Your evaluation is being prepared...`.
-
-Optional backend configuration:
-
-```env
-IELTS_PART1_QUESTIONS=4
-IELTS_PART3_QUESTIONS=4
-IELTS_PREPARATION_SECONDS=60
-IELTS_LONG_TURN_SECONDS=120
-```
-
-The mode is selected when creating a conversation with `mode=general` or `mode=ielts`, and the realtime socket receives the same mode as its `mode` query parameter.
-
-## Phase 5: IELTS Evaluation and AI Coach
-
-After a completed IELTS exam, `GET /api/conversations/{conversation_id}/evaluation` creates or returns a structured AI estimate. Deterministic metrics cover word count, speaking rate, fillers, repetitions, vocabulary diversity, sentence complexity, and available pauses. The LLM reviews grammar, lexical choices, and examples; pronunciation is isolated behind a replaceable analyzer interface and is marked unavailable until a phoneme provider is configured.
-
-Reports show fluency, vocabulary, grammar, pronunciation, and overall estimated bands, strengths, weaknesses, examples, and recommendations. Every result is labelled as an AI estimate, not an official IELTS score. Coach exercises target the highest-impact weaknesses. `POST /api/evaluations/{evaluation_id}/practice` starts a normal realtime voice session, and ending that session stores deterministic metrics plus a comparison with the previous attempt.
-
-Phase 5 does not add long-term progress analytics, official scoring, or pronunciation/phoneme evaluation.
-
-## Phase 6: Production, Optimization and Personalization
-
-Production deployments should set `ENVIRONMENT=production`, a strong random `JWT_SECRET`, `SECURE_COOKIES=true`, and `REQUIRE_WEBSOCKET_AUTH=true`. Keep `GEMINI_API_KEY` server-side only; it is never sent to the frontend. Configure `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`, `REQUEST_RATE_LIMIT`, `REQUEST_RATE_WINDOW_SECONDS`, and `LOG_LEVEL` for the deployment size.
-
-`/health` reports database readiness and optional Redis availability. `/metrics` exposes in-process request, realtime, provider, retry, latency, and rate-limit counters. For multiple API workers, forward these values to a shared metrics system or replace the in-process collector with Prometheus/OpenTelemetry. Redis remains optional locally but should be enabled for shared rate limits and distributed session state in production.
-
-Phase 6 adds transparent usage records and estimated cost reporting at `/api/conversations/{conversation_id}/cost` and `/api/progress`. Estimates are planning signals, not provider invoices; update the pricing constants in `app/core/observability.py` when provider pricing changes. The Progress dashboard combines IELTS evaluations and coach attempts, highlights recurring weaknesses, tracks score trends, and recommends the next practice activity.
-
-For production, run behind HTTPS with a reverse proxy that supports WebSocket upgrade, use PostgreSQL instead of SQLite, configure backups and migrations, cap request/audio sizes, and centralize structured logs. Never commit `.env` or expose the API key in browser code or client-visible logs.
+For production, use HTTPS and a reverse proxy that supports WebSocket upgrades. Configure a strong `JWT_SECRET`, set `ENVIRONMENT=production`, enable `SECURE_COOKIES` and `REQUIRE_WEBSOCKET_AUTH`, and keep credentials in the deployment's secret manager. SQLite is intended for local development; use a managed database and backups for production. Redis is recommended when rate limits or session state must be shared across multiple backend workers. `/metrics` exposes in-process counters, which should be forwarded to shared monitoring in a multi-worker deployment.
