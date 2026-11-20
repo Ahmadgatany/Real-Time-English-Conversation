@@ -40,6 +40,7 @@ class RealtimeConnection:
         self.mode = mode
         self.voice_mode = voice_mode if voice_mode in {"gemini", "browser"} else "gemini"
         self.settings: Settings = ai_provider.settings
+        self.audio_transport_mode = self.settings.audio_transport_mode if self.settings.audio_transport_mode in {"incremental", "buffered"} else "incremental"
         self.conversation_engine = conversation_engine or ConversationEngine(self.settings, ai_provider)
         self.ielts_exam = IELTSExamSession(IELTSConfig(
             part1_questions=self.settings.ielts_part1_questions,
@@ -60,6 +61,7 @@ class RealtimeConnection:
         self.live_audio_open = False
         self.live_audio_chunk_sequence = 0
         self.live_audio_stream_sequence = 0
+        self.buffered_live_audio_chunks: list[bytes] = []
         self.live_transcript = ""
         self.live_response_text = ""
         self.turn_started_at: float | None = None
@@ -92,7 +94,10 @@ class RealtimeConnection:
             "transport": transport,
             "provider": "gemini",
             "model": self.settings.gemini_live_model if transport == "live_pcm" else self.settings.gemini_model,
-            "streamingMode": "incremental_gemini_live_pcm" if transport == "live_pcm" else "legacy_buffered_turns",
+            "streamingMode": (
+                "incremental_gemini_live_pcm" if self.audio_transport_mode == "incremental" else "buffered_gemini_live_pcm_output"
+            ) if transport == "live_pcm" else "legacy_buffered_turns",
+            "outputTransportMode": self.audio_transport_mode if transport == "live_pcm" else "legacy",
             "latencyConfig": {
                 "sampleRateHz": 24_000,
                 "channels": 1,
@@ -127,6 +132,11 @@ class RealtimeConnection:
             await self._send_error("The conversation could not be completed")
         finally:
             await self._cancel_processing(send_event=False)
+            self.audio_buffer.clear()
+            self.live_transcript = ""
+            self.live_response_text = ""
+            self.live_audio_open = False
+            self.buffered_live_audio_chunks.clear()
             if self.exam_timer_task:
                 self.exam_timer_task.cancel()
                 await asyncio.gather(self.exam_timer_task, return_exceptions=True)
@@ -138,6 +148,7 @@ class RealtimeConnection:
             await self._cache_session_state("disconnected", delete=True)
             if self.session:
                 self.session_manager.remove(self.session.session_id)
+                self.session = None
 
     async def _handle_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
@@ -214,6 +225,9 @@ class RealtimeConnection:
                         if self.turn_last_gemini_chunk_at is not None:
                             self.turn_gemini_chunk_intervals_ms.append((received_at - self.turn_last_gemini_chunk_at) * 1000)
                         self.turn_last_gemini_chunk_at = received_at
+                        if self.audio_transport_mode == "buffered":
+                            self.buffered_live_audio_chunks.append(pcm)
+                            continue
                         if not self.live_audio_open:
                             self.live_audio_open = True
                             self.live_audio_chunk_sequence = 0
@@ -233,19 +247,59 @@ class RealtimeConnection:
                         self._mark_audio_chunk_sent()
                         self.live_audio_chunk_sequence += 1
                 if content.get("interrupted"):
+                    if self.audio_transport_mode == "buffered":
+                        self.buffered_live_audio_chunks.clear()
                     if self.live_audio_open:
                         await self._end_live_audio_stream(interrupted=True)
                     self.live_audio_open = False
                     await self.websocket.send_json({"type": "response_interrupted"})
                 if content.get("turnComplete"):
                     self.turn_audio_generation_complete_at = time.perf_counter()
+                    if self.audio_transport_mode == "buffered":
+                        await self._flush_buffered_live_audio()
                     await self._complete_live_turn()
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Gemini Live receive loop failed")
             metrics.increment("realtime.live.failures")
+            self.buffered_live_audio_chunks.clear()
+            if self.audio_transport_mode == "buffered" and self.live_audio_open:
+                try:
+                    await self._end_live_audio_stream(interrupted=True)
+                except Exception:
+                    logger.debug("Unable to close partial buffered PCM response", exc_info=True)
+                await self.websocket.send_json({"type": "response_interrupted"})
             await self._send_error("Live audio connection was interrupted. Please try again.")
+        finally:
+            self.buffered_live_audio_chunks.clear()
+
+    async def _flush_buffered_live_audio(self) -> None:
+        chunks = self.buffered_live_audio_chunks
+        self.buffered_live_audio_chunks = []
+        if not chunks:
+            return
+        self.live_audio_open = True
+        self.live_audio_chunk_sequence = 0
+        self.live_audio_stream_sequence += 1
+        stream_id = self.live_audio_stream_sequence
+        await self.websocket.send_json({
+            "type": "audio_start",
+            "streamId": stream_id,
+            "streaming": False,
+            "buffered": True,
+            "mimeType": "audio/pcm;rate=24000",
+            "sampleRateHz": 24_000,
+            "channels": 1,
+            "pcmFormat": "s16le",
+        })
+        for pcm in chunks:
+            sequence = self.live_audio_chunk_sequence
+            await self.websocket.send_json({"type": "audio_chunk", "streamId": stream_id, "sequence": sequence})
+            await self.websocket.send_bytes(pcm)
+            self._mark_audio_chunk_sent()
+            self.live_audio_chunk_sequence += 1
+        await self._end_live_audio_stream()
 
     async def _complete_live_turn(self) -> None:
         if self.live_audio_open:

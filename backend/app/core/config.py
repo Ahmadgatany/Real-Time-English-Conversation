@@ -10,6 +10,7 @@ class Settings:
     gemini_tts_voice: str = "Kore"
     realtime_provider: str = "live"
     realtime_fallback_provider: str = "legacy"
+    audio_transport_mode: str = "incremental"
     gemini_live_model: str = "gemini-3.8-live"
     gemini_transcribe_model: str = "gemini-3.5-transcribe-live"
     gemini_live_voice: str = "Kore"
@@ -56,6 +57,11 @@ def get_settings() -> Settings:
         gemini_tts_voice=os.getenv("GEMINI_TTS_VOICE", "Kore"),
         realtime_provider=os.getenv("REALTIME_PROVIDER", "live").lower(),
         realtime_fallback_provider=os.getenv("REALTIME_FALLBACK_PROVIDER", "legacy").lower(),
+        audio_transport_mode=(
+            os.getenv("AUDIO_TRANSPORT_MODE", "incremental").strip().lower()
+            if os.getenv("AUDIO_TRANSPORT_MODE", "incremental").strip().lower() in {"incremental", "buffered"}
+            else "incremental"
+        ),
         gemini_live_model=os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live"),
         gemini_transcribe_model=os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe-live"),
         gemini_live_voice=os.getenv("GEMINI_LIVE_VOICE", os.getenv("GEMINI_TTS_VOICE", "Kore")),

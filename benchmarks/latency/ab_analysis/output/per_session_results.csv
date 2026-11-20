@@ -1,0 +1,13 @@
+﻿experiment,metric,buffered_mean_ms,incremental_mean_ms,improvement_percent,buffered_valid_turns,incremental_valid_turns,compatible
+التجربة 1,TTFT,819.9,780.7,4.781070862300273,10,10,True
+التجربة 1,First audio,8656.1,781.9,90.96706368919028,10,10,True
+التجربة 1,Playback start,8764.4,862.6,90.15791155127562,10,10,True
+التجربة 1,Playback complete,16536.0,8361.3,49.43577648766328,10,10,True
+التجربة 2,TTFT,1159.5,1163.5,-0.344976282880552,10,10,True
+التجربة 2,First audio,7768.9,1164.7,85.00817361531233,10,10,True
+التجربة 2,Playback start,7941.6,1245.3,84.31928074947113,10,10,True
+التجربة 2,Playback complete,14471.3,8235.6,43.090116299157636,10,10,True
+التجربة 3,TTFT,883.5,757.4,14.27277872099604,10,10,True
+التجربة 3,First audio,8818.3,759.0,91.39289885805654,10,10,True
+التجربة 3,Playback start,9001.9,840.1,90.66752574456504,10,10,True
+التجربة 3,Playback complete,16854.2,7708.1,54.26599897948285,10,10,True

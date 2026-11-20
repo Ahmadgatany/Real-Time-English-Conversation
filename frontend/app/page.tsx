@@ -2,6 +2,10 @@
 
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { PcmStreamPlayer } from "./pcm-stream-player";
+import { MAX_RECONNECT_ATTEMPTS, reconnectDelay } from "./reconnect-policy";
+import { createBenchmarkId } from "./benchmark-ids";
+import { BufferedPcmOutput } from "./buffered-pcm-output";
+import { actualOutputTransportMode } from "./benchmark-metadata";
 
 type CapturedLatencyTurn = {
   end_of_speech_to_first_text_ms: number | null;
@@ -28,6 +32,7 @@ type Exercise = { skill: string; prompt: string; target_duration_seconds: number
 type PracticeAttempt = { id: string; conversation_id: string; evaluation_id: string; skill: string; prompt: string; target_duration_seconds: number; transcript: string; metrics: Record<string, number>; comparison: { improvements?: string[]; remaining_weaknesses?: string[] } };
 type Progress = { score_history: Array<{ created_at: string; scores: Record<string, number>; kind: string }>; trends: Record<string, { latest: number | null; change: number }>; recurring_weaknesses: string[]; recommended_next: Exercise; cost: { total_usd: number; records: number } };
 type Line = { role: "user" | "assistant"; text: string };
+type BenchmarkDocument = { schema_version: number; conversation_id: string; generated_at: string; updated_at?: string; metadata: Record<string, unknown> & { capture_id: string; export_id: string }; completed_turns: CapturedLatencyTurn[]; turn_ids: string[]; turn_timestamps: string[] };
 type View = "home" | "conversation" | "evaluation" | "progress" | "history" | "profile" | "settings";
 
 const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
@@ -123,13 +128,42 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
   const [latencies, setLatencies] = useState<number[]>([]); const [latestLatency, setLatestLatency] = useState<{ ttft?: number; firstAudio?: number; playbackStart?: number; playbackComplete?: number } | null>(null);
   const [latestBackendLatency, setLatestBackendLatency] = useState<Record<string, unknown> | null>(null);
   const [benchmarkTurns, setBenchmarkTurns] = useState<CapturedLatencyTurn[]>([]);
-  const socketRef = useRef<WebSocket | null>(null); const streamRef = useRef<MediaStream | null>(null); const recorderRef = useRef<MediaRecorder | null>(null); const audioContextRef = useRef<AudioContext | null>(null); const audioSourceRef = useRef<AudioBufferSourceNode | null>(null); const audioQueueRef = useRef<Blob[]>([]); const audioPlayingRef = useRef(false); const audioGenerationRef = useRef(0); const browserSpeechRef = useRef(false); const chunksRef = useRef<Blob[]>([]); const responseChunksRef = useRef<Blob[]>([]); const lastAssistantTextRef = useRef(""); const responseMimeRef = useRef("audio/wav"); const startedAtRef = useRef(Date.now()); const connectionAttemptRef = useRef(0); const liveTransportRef = useRef(false); const recordingRef = useRef(false); const liveActivityRef = useRef(false); const pcmSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set()); const nextPcmStartRef = useRef(0); const liveAudioEndedRef = useRef(false); const captureSourceRef = useRef<MediaStreamAudioSourceNode | null>(null); const captureNodeRef = useRef<ScriptProcessorNode | null>(null); const clientTurnStartRef = useRef<number | null>(null); const firstAudioReceivedRef = useRef<number | null>(null); const turnTextAtRef = useRef<number | null>(null); const playbackStartedRef = useRef(false); const pcmStreamPlayerRef = useRef<PcmStreamPlayer | null>(null); const streamingPcmRef = useRef(false); const pendingPcmSequenceRef = useRef<number | null>(null); const activePcmStreamIdRef = useRef<number | null>(null); const nextClientPcmSequenceRef = useRef(0); const previousClientAudioAtRef = useRef<number | null>(null); const currentTurnRef = useRef<{ start: number; firstText?: number; firstAudio?: number; playbackStart?: number; playbackComplete?: number; chunkIntervals: number[]; backend?: Record<string, unknown> } | null>(null); const benchmarkMetadataRef = useRef<Record<string, unknown>>({});
-  useEffect(() => { const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - startedAtRef.current) / 1000)), 1000); const attempt = ++connectionAttemptRef.current; start(attempt); return () => { window.clearInterval(timer); connectionAttemptRef.current += 1; cleanup(); }; }, []);
+  const benchmarkTurnsRef = useRef<CapturedLatencyTurn[]>([]);
+  const [benchmarkIdentity] = useState(() => ({ captureId: createBenchmarkId(), exportId: createBenchmarkId(), generatedAt: new Date().toISOString() }));
+  const benchmarkReadyRef = useRef<Promise<BenchmarkDocument | null> | null>(null);
+  const benchmarkSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const unsavedBenchmarkTurnsRef = useRef<Array<{ turn: CapturedLatencyTurn; turnId: string; turnTimestamp: string }>>([]);
+  const [bufferedPcmOutput] = useState(() => new BufferedPcmOutput());
+  const bufferedPcmRef = useRef(false);
+  const socketRef = useRef<WebSocket | null>(null); const streamRef = useRef<MediaStream | null>(null); const microphoneRequestRef = useRef<Promise<MediaStream> | null>(null); const recorderRef = useRef<MediaRecorder | null>(null); const audioContextRef = useRef<AudioContext | null>(null); const audioSourceRef = useRef<AudioBufferSourceNode | null>(null); const audioQueueRef = useRef<Blob[]>([]); const audioPlayingRef = useRef(false); const audioGenerationRef = useRef(0); const browserSpeechRef = useRef(false); const chunksRef = useRef<Blob[]>([]); const responseChunksRef = useRef<Blob[]>([]); const lastAssistantTextRef = useRef(""); const responseMimeRef = useRef("audio/wav"); const startedAtRef = useRef(Date.now()); const connectionAttemptRef = useRef(0); const reconnectTimerRef = useRef<number | null>(null); const stableConnectionTimerRef = useRef<number | null>(null); const reconnectAttemptsRef = useRef(0); const endedRef = useRef(false); const liveTransportRef = useRef(false); const recordingRef = useRef(false); const liveActivityRef = useRef(false); const pcmSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set()); const nextPcmStartRef = useRef(0); const liveAudioEndedRef = useRef(false); const captureSourceRef = useRef<MediaStreamAudioSourceNode | null>(null); const captureNodeRef = useRef<ScriptProcessorNode | null>(null); const clientTurnStartRef = useRef<number | null>(null); const firstAudioReceivedRef = useRef<number | null>(null); const turnTextAtRef = useRef<number | null>(null); const playbackStartedRef = useRef(false); const pcmStreamPlayerRef = useRef<PcmStreamPlayer | null>(null); const streamingPcmRef = useRef(false); const pendingPcmSequenceRef = useRef<number | null>(null); const activePcmStreamIdRef = useRef<number | null>(null); const nextClientPcmSequenceRef = useRef(0); const previousClientAudioAtRef = useRef<number | null>(null); const currentTurnRef = useRef<{ start: number; firstText?: number; firstAudio?: number; playbackStart?: number; playbackComplete?: number; chunkIntervals: number[]; backend?: Record<string, unknown> } | null>(null); const benchmarkMetadataRef = useRef<Record<string, unknown>>({});
+  useEffect(() => {
+    endedRef.current = false;
+    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - startedAtRef.current) / 1000)), 1000);
+    const attempt = ++connectionAttemptRef.current;
+    benchmarkReadyRef.current = api<BenchmarkDocument | null>(`/api/conversations/${conversation.id}/benchmark`).then((document) => {
+      if (document) {
+        benchmarkIdentity.captureId = document.metadata.capture_id;
+        benchmarkIdentity.exportId = document.metadata.export_id;
+        benchmarkIdentity.generatedAt = document.generated_at;
+        benchmarkMetadataRef.current = document.metadata;
+        benchmarkTurnsRef.current = document.completed_turns;
+        setBenchmarkTurns(document.completed_turns);
+        setLatencies(document.completed_turns.flatMap((turn) => typeof turn.frontend_playback_complete_ms === "number" ? [turn.frontend_playback_complete_ms] : []));
+      }
+      return document;
+    }).catch((reason) => {
+      console.error("[conversation] Could not restore benchmark document", reason);
+      setStatus("Benchmark history could not be loaded; saving is paused to protect its original IDs.");
+      throw reason;
+    });
+    void benchmarkReadyRef.current.then(() => start(attempt)).catch(() => undefined);
+    return () => { window.clearInterval(timer); connectionAttemptRef.current += 1; cleanup(); };
+  }, []);
   useEffect(() => { if (!examDeadline) { setExamRemaining(null); return; } const update = () => setExamRemaining(Math.max(0, Math.ceil((examDeadline - Date.now()) / 1000))); update(); const timer = window.setInterval(update, 250); return () => window.clearInterval(timer); }, [examDeadline]);
-  async function start(attempt: number) { try { const stream = await navigator.mediaDevices.getUserMedia({ audio: true }); if (attempt !== connectionAttemptRef.current) { stream.getTracks().forEach((track) => track.stop()); return; } streamRef.current = stream; await ensureAudioContext().catch((error) => console.error("[conversation] Initial AudioContext setup failed", error)); const socket = new WebSocket(`${websocketBase}?conversation_id=${conversation.id}&mode=${conversation.mode}&voice=gemini`); socket.binaryType = "blob"; socket.onopen = () => { if (attempt !== connectionAttemptRef.current) { socket.close(); return; } socketRef.current = socket; setConnected(true); setStatus(conversation.mode === "ielts" ? "Examiner introduction" : "Connecting audio..."); }; socket.onmessage = handleMessage; socket.onerror = () => { console.error("[conversation] WebSocket error"); setStatus("Connection error"); }; socket.onclose = () => { setConnected(false); stopAssistantAudio(); }; } catch { if (attempt === connectionAttemptRef.current) setStatus("Microphone access is required"); } }
+  async function start(attempt: number, acquireMicrophone = true) { try { if (attempt !== connectionAttemptRef.current || endedRef.current) return; if (acquireMicrophone && !streamRef.current) { let request = microphoneRequestRef.current; if (!request) { request = navigator.mediaDevices.getUserMedia({ audio: true }); microphoneRequestRef.current = request; void request.catch(() => { if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; }); } const stream = await request; if (attempt !== connectionAttemptRef.current || endedRef.current) { if (endedRef.current) { stream.getTracks().forEach((track) => track.stop()); if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; } return; } streamRef.current = stream; if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; await ensureAudioContext().catch((error) => console.error("[conversation] Initial AudioContext setup failed", error)); } if (attempt !== connectionAttemptRef.current || endedRef.current) return; setStatus(reconnectAttemptsRef.current ? "Reconnecting..." : "Connecting..."); const socket = new WebSocket(`${websocketBase}?conversation_id=${conversation.id}&mode=${conversation.mode}&voice=gemini`); socketRef.current = socket; socket.binaryType = "blob"; socket.onopen = () => { if (attempt !== connectionAttemptRef.current || endedRef.current) { socket.close(); return; } if (stableConnectionTimerRef.current !== null) window.clearTimeout(stableConnectionTimerRef.current); stableConnectionTimerRef.current = window.setTimeout(() => { reconnectAttemptsRef.current = 0; stableConnectionTimerRef.current = null; }, 30000); setConnected(true); setStatus("Connected. Restoring conversation..."); }; socket.onmessage = (event) => { if (socketRef.current === socket && !endedRef.current) handleMessage(event); }; socket.onerror = () => { if (socketRef.current === socket) setStatus("Connection interrupted..."); }; socket.onclose = () => { if (socketRef.current !== socket || endedRef.current || attempt !== connectionAttemptRef.current) return; socketRef.current = null; if (stableConnectionTimerRef.current !== null) window.clearTimeout(stableConnectionTimerRef.current); stableConnectionTimerRef.current = null; setConnected(false); recordingRef.current = false; setRecording(false); liveActivityRef.current = false; const recorder = recorderRef.current; if (recorder) { recorder.ondataavailable = null; recorder.onstop = null; if (recorder.state !== "inactive") recorder.stop(); } recorderRef.current = null; captureNodeRef.current?.disconnect(); captureSourceRef.current?.disconnect(); captureNodeRef.current = null; captureSourceRef.current = null; chunksRef.current = []; responseChunksRef.current = []; currentTurnRef.current = null; clientTurnStartRef.current = null; stopAssistantAudio(); if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) { setStatus("Disconnected. Please end this session and try again."); return; } const delay = reconnectDelay(reconnectAttemptsRef.current + 1); reconnectAttemptsRef.current += 1; setStatus(`Connection lost. Reconnecting (${reconnectAttemptsRef.current}/${MAX_RECONNECT_ATTEMPTS})...`); reconnectTimerRef.current = window.setTimeout(() => { if (!endedRef.current && attempt === connectionAttemptRef.current) void start(attempt, false); }, delay); }; } catch { if (!endedRef.current && attempt === connectionAttemptRef.current) setStatus("Microphone access is required"); } }
   async function ensureAudioContext() { const context = audioContextRef.current ?? new AudioContext({ sampleRate: 16000 }); audioContextRef.current = context; if (context.state === "suspended") await context.resume(); console.info("[conversation] AudioContext ready", context.state); return context; }
-  function stopAssistantAudio() { audioGenerationRef.current += 1; audioQueueRef.current = []; audioPlayingRef.current = false; pcmStreamPlayerRef.current?.stop(); pcmStreamPlayerRef.current = null; streamingPcmRef.current = false; pendingPcmSequenceRef.current = null; activePcmStreamIdRef.current = null; for (const pcmSource of pcmSourcesRef.current) { try { pcmSource.stop(); } catch { /* source may already have ended */ } pcmSource.disconnect(); } pcmSourcesRef.current.clear(); if ("speechSynthesis" in window) window.speechSynthesis.cancel(); browserSpeechRef.current = false; const source = audioSourceRef.current; audioSourceRef.current = null; if (source) { try { source.stop(); } catch { /* source may already have ended */ } source.disconnect(); } console.info("[conversation] assistant audio stopped"); }
-  function cleanup() { recorderRef.current?.stop(); recorderRef.current = null; captureNodeRef.current?.disconnect(); captureSourceRef.current?.disconnect(); captureNodeRef.current = null; captureSourceRef.current = null; streamRef.current?.getTracks().forEach((track) => track.stop()); stopAssistantAudio(); const audioContext = audioContextRef.current; audioContextRef.current = null; if (audioContext && audioContext.state !== "closed") void audioContext.close().catch(() => undefined); socketRef.current?.close(); }
+  function stopAssistantAudio() { audioGenerationRef.current += 1; audioQueueRef.current = []; responseChunksRef.current = []; audioPlayingRef.current = false; pcmStreamPlayerRef.current?.stop(); pcmStreamPlayerRef.current = null; streamingPcmRef.current = false; bufferedPcmRef.current = false; bufferedPcmOutput.clear(); pendingPcmSequenceRef.current = null; activePcmStreamIdRef.current = null; for (const pcmSource of pcmSourcesRef.current) { try { pcmSource.stop(); } catch { /* source may already have ended */ } pcmSource.disconnect(); } pcmSourcesRef.current.clear(); if ("speechSynthesis" in window) window.speechSynthesis.cancel(); browserSpeechRef.current = false; const source = audioSourceRef.current; audioSourceRef.current = null; if (source) { try { source.stop(); } catch { /* source may already have ended */ } source.disconnect(); } console.info("[conversation] assistant audio stopped"); }
+  function cleanup() { endedRef.current = true; if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current); if (stableConnectionTimerRef.current !== null) window.clearTimeout(stableConnectionTimerRef.current); reconnectTimerRef.current = null; stableConnectionTimerRef.current = null; recordingRef.current = false; if (recorderRef.current) { recorderRef.current.ondataavailable = null; recorderRef.current.onstop = null; if (recorderRef.current.state !== "inactive") recorderRef.current.stop(); } recorderRef.current = null; captureNodeRef.current?.disconnect(); captureSourceRef.current?.disconnect(); captureNodeRef.current = null; captureSourceRef.current = null; streamRef.current?.getTracks().forEach((track) => track.stop()); stopAssistantAudio(); const audioContext = audioContextRef.current; audioContextRef.current = null; if (audioContext && audioContext.state !== "closed") void audioContext.close().catch(() => undefined); socketRef.current?.close(); socketRef.current = null; }
   function send(event: Record<string, string>) { if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send(JSON.stringify(event)); }
   function startLiveCapture(stream: MediaStream) { void ensureAudioContext().then((context) => { liveActivityRef.current = true; send({ type: "audio_start", contentType: "audio/pcm;rate=16000" }); const source = context.createMediaStreamSource(stream); const processor = context.createScriptProcessor(2048, 1, 1); processor.onaudioprocess = (event) => { if (!recordingRef.current || socketRef.current?.readyState !== WebSocket.OPEN) return; const samples = event.inputBuffer.getChannelData(0); const ratio = context.sampleRate / 16000; const targetLength = Math.floor(samples.length / ratio); const pcm = new Int16Array(targetLength); for (let index = 0; index < targetLength; index += 1) { const sample = samples[Math.min(samples.length - 1, Math.floor(index * ratio))]; pcm[index] = Math.max(-1, Math.min(1, sample)) * 0x7fff; } socketRef.current.send(pcm.buffer); }; source.connect(processor); processor.connect(context.destination); captureSourceRef.current = source; captureNodeRef.current = processor; }); }
   function beginRecording() { const stream = streamRef.current; if (!stream || recordingRef.current || socketRef.current?.readyState !== WebSocket.OPEN) return; recordingRef.current = true; if (liveTransportRef.current) { setRecording(true); startLiveCapture(stream); setStatus("Listening... Press again when you are finished."); return; } void ensureAudioContext().catch((error) => console.error("[conversation] AudioContext resume failed", error)); const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm"; const recorder = new MediaRecorder(stream, { mimeType: mime }); chunksRef.current = []; recorder.ondataavailable = (event) => { if (event.data.size) chunksRef.current.push(event.data); }; recorder.onstop = async () => { const audio = new Blob(chunksRef.current, { type: mime }); send({ type: "audio_start", contentType: mime }); if (audio.size && socketRef.current?.readyState === WebSocket.OPEN) { socketRef.current.send(await audio.arrayBuffer()); send({ type: "audio_end" }); setStatus("Thinking..."); } }; recorderRef.current = recorder; recorder.start(250); setRecording(true); setStatus("Listening... Press again when you are finished."); }
@@ -164,7 +198,20 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       frontend_playback_complete_ms: Math.round(turn.playbackComplete),
       backend_audio_chunk_intervals_ms: Array.isArray(turn.backend.backendChunkIntervalsMs) ? turn.backend.backendChunkIntervalsMs as number[] : [],
     };
-    setBenchmarkTurns((all) => [...all, captured]);
+    const updatedTurns = [...benchmarkTurnsRef.current, captured];
+    benchmarkTurnsRef.current = updatedTurns;
+    setBenchmarkTurns(updatedTurns);
+    unsavedBenchmarkTurnsRef.current.push({ turn: captured, turnId: createBenchmarkId(), turnTimestamp: new Date().toISOString() });
+    benchmarkSaveQueueRef.current = benchmarkSaveQueueRef.current.then(async () => {
+      while (unsavedBenchmarkTurnsRef.current.length) {
+        const pending = unsavedBenchmarkTurnsRef.current[0];
+        await retrySaveBenchmarkTurn(pending.turn, pending.turnId, pending.turnTimestamp);
+        unsavedBenchmarkTurnsRef.current.shift();
+      }
+    }).catch((reason) => {
+      console.error("[conversation] Benchmark export persistence failed", reason);
+      setStatus("A latency update could not be saved. Keep the conversation open and complete another turn to retry.");
+    });
     currentTurnRef.current = null;
     clientTurnStartRef.current = null;
   }
@@ -179,6 +226,16 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       if (turn && firstAudioReceivedRef.current === null) firstAudioReceivedRef.current = receivedAt;
       if (turn && previousClientAudioAtRef.current !== null) turn.chunkIntervals.push(receivedAt - previousClientAudioAtRef.current);
       previousClientAudioAtRef.current = receivedAt;
+      if (bufferedPcmRef.current) {
+        try {
+          bufferedPcmOutput.append(chunk);
+        } catch (error) {
+          console.error("[conversation] Invalid buffered PCM response", error);
+          stopAssistantAudio();
+          setStatus("Buffered audio response was interrupted");
+        }
+        return;
+      }
       if (streamingPcmRef.current) {
         const sequence = pendingPcmSequenceRef.current;
         pendingPcmSequenceRef.current = null;
@@ -198,7 +255,7 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       console.info("[conversation] Received audio chunk", chunk.size);
       return;
     }
-    const message = JSON.parse(event.data) as { type: string; text?: string; mimeType?: string; message?: string; state?: string; deadlineAt?: number | null; remainingSeconds?: number | null; mode?: string; transport?: string; provider?: string; model?: string; streamingMode?: string; latencyConfig?: Record<string, unknown> | null; streaming?: boolean; streamId?: number; sequence?: number; sampleRateHz?: number; channels?: number; pcmFormat?: string; interrupted?: boolean; [key: string]: unknown };
+    const message = JSON.parse(event.data) as { type: string; text?: string; mimeType?: string; message?: string; state?: string; deadlineAt?: number | null; remainingSeconds?: number | null; mode?: string; transport?: string; provider?: string; model?: string; streamingMode?: string; outputTransportMode?: unknown; latencyConfig?: Record<string, unknown> | null; streaming?: boolean; streamId?: number; sequence?: number; sampleRateHz?: number; channels?: number; pcmFormat?: string; interrupted?: boolean; [key: string]: unknown };
     console.info("[conversation] Received event", message.type);
     if (message.type === "latency_metrics") {
       setLatestBackendLatency(message);
@@ -207,7 +264,7 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
     }
     if (message.type === "session_ready") {
       liveTransportRef.current = message.transport === "live_pcm";
-      benchmarkMetadataRef.current = { provider: message.provider, model: message.model, streamingMode: message.streamingMode, latencyConfig: message.latencyConfig, voiceMode: message.voiceMode, transport: message.transport, conversationMode: conversation.mode };
+      benchmarkMetadataRef.current = { provider: message.provider, model: message.model, streamingMode: message.streamingMode, outputTransportMode: actualOutputTransportMode(message), latencyConfig: message.latencyConfig, voiceMode: message.voiceMode, transport: message.transport, conversationMode: conversation.mode };
       setStatus("Press Speak when you are ready.");
     }
     if (message.type === "transcript" && message.text) setLines((items) => [...items, { role: "user", text: message.text! }]);
@@ -230,6 +287,20 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       responseChunksRef.current = [];
       responseMimeRef.current = message.mimeType ?? "audio/wav";
       liveAudioEndedRef.current = false;
+      if (message.buffered && responseMimeRef.current.startsWith("audio/pcm")) {
+        if (message.sampleRateHz !== 24000 || message.channels !== 1 || message.pcmFormat !== "s16le" || typeof message.streamId !== "number") {
+          console.error("[conversation] Unsupported buffered Live PCM format", message);
+          stopAssistantAudio();
+          return;
+        }
+        pcmStreamPlayerRef.current?.stop();
+        pcmStreamPlayerRef.current = null;
+        bufferedPcmRef.current = true;
+        bufferedPcmOutput.begin(message.streamId);
+        nextClientPcmSequenceRef.current = 0;
+        pendingPcmSequenceRef.current = null;
+        activePcmStreamIdRef.current = message.streamId;
+      }
       if (message.streaming && responseMimeRef.current.startsWith("audio/pcm")) {
         if (message.sampleRateHz !== 24000 || message.channels !== 1 || message.pcmFormat !== "s16le") {
           console.error("[conversation] Unsupported Live PCM format", message);
@@ -260,8 +331,59 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       pendingPcmSequenceRef.current = message.sequence;
       nextClientPcmSequenceRef.current += 1;
     }
+    if (message.type === "audio_chunk" && bufferedPcmRef.current) {
+      try {
+        if (typeof message.streamId !== "number" || typeof message.sequence !== "number") {
+          throw new Error("Buffered PCM chunk is missing its sequence metadata");
+        }
+        bufferedPcmOutput.expectChunk(message.streamId, message.sequence);
+        nextClientPcmSequenceRef.current += 1;
+      } catch (error) {
+        console.error("[conversation] Invalid buffered PCM sequence", error);
+        stopAssistantAudio();
+      }
+    }
     if (message.type === "audio_end" && !browserSpeechRef.current) {
-      if (streamingPcmRef.current) {
+      if (bufferedPcmRef.current) {
+        try {
+          if (typeof message.streamId !== "number" || typeof message.chunkCount !== "number") {
+            throw new Error("Buffered PCM end event is missing stream metadata");
+          }
+          const audio = bufferedPcmOutput.finish(message.streamId, message.chunkCount);
+          bufferedPcmRef.current = false;
+          activePcmStreamIdRef.current = null;
+          if (message.interrupted) {
+            stopAssistantAudio();
+            currentTurnRef.current = null;
+            clientTurnStartRef.current = null;
+          } else if (audio) {
+            const context = audioContextRef.current;
+            if (!context) {
+              setStatus("Audio playback is unavailable");
+              return;
+            }
+            const player = new PcmStreamPlayer(context, {
+              onPlaybackStart: (time) => recordPlaybackStart(time),
+              onPlaybackComplete: (time) => { recordPlaybackComplete(time); setStatus("Press Speak when you are ready."); },
+            });
+            pcmStreamPlayerRef.current?.stop();
+            pcmStreamPlayerRef.current = player;
+            player.start();
+            void player.append(0, audio).then(() => player.finish()).catch((error) => {
+              console.error("[conversation] Buffered PCM playback failed", error);
+              stopAssistantAudio();
+              setStatus("Buffered audio playback failed");
+            });
+          } else {
+            setStatus("Press Speak when you are ready.");
+          }
+        } catch (error) {
+          console.error("[conversation] Invalid buffered PCM end event", error);
+          stopAssistantAudio();
+          currentTurnRef.current = null;
+          clientTurnStartRef.current = null;
+        }
+      } else if (streamingPcmRef.current) {
         if (message.streamId !== activePcmStreamIdRef.current) { console.error("[conversation] PCM end event stream ID mismatch"); stopAssistantAudio(); return; }
         if (message.interrupted) { stopAssistantAudio(); currentTurnRef.current = null; clientTurnStartRef.current = null; }
         else if (pendingPcmSequenceRef.current !== null) {
@@ -294,20 +416,57 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
     if (message.type === "exam_wait") setStatus(message.message ?? "Please wait for the examiner");
     if (message.type === "error") setStatus(message.message ?? "Something went wrong");
   }
-  function downloadLatencyBenchmark() {
-    const timestamp = new Date().toISOString();
-    const exportData = { schema_version: 1, generated_at: timestamp, metadata: benchmarkMetadataRef.current, completed_turns: benchmarkTurns };
-    const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `latency-export-${timestamp.replace(/[:.]/g, "-")}.json`;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  async function saveBenchmarkTurn(turn: CapturedLatencyTurn, turnId: string, turnTimestamp: string) {
+    await benchmarkReadyRef.current;
+    const agent = navigator.userAgent;
+    const browser = agent.match(/Edg\/(\S+)/) ? { name: "Edge", version: agent.match(/Edg\/(\S+)/)?.[1] } : agent.match(/Firefox\/(\S+)/) ? { name: "Firefox", version: agent.match(/Firefox\/(\S+)/)?.[1] } : agent.match(/(?:Chrome|CriOS)\/(\S+)/) ? { name: "Chrome", version: agent.match(/(?:Chrome|CriOS)\/(\S+)/)?.[1] } : agent.match(/Version\/(\S+).*Safari/) ? { name: "Safari", version: agent.match(/Version\/(\S+).*Safari/)?.[1] } : { name: "unknown", version: "unknown" };
+    const navigatorWithHints = navigator as Navigator & { userAgentData?: { platform?: string } };
+    const platform = navigatorWithHints.userAgentData?.platform || navigator.platform || "unknown";
+    const operatingSystem = /Windows/i.test(agent) ? "Windows" : /Android/i.test(agent) ? "Android" : /iPhone|iPad|iPod/i.test(agent) ? "iOS" : /Mac OS/i.test(agent) ? "macOS" : /Linux/i.test(agent) ? "Linux" : "unknown";
+    const device = { platform, hardware_concurrency: navigator.hardwareConcurrency ?? "unknown", device_memory_gb: (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? "unknown" };
+    const metadata = {
+      ...benchmarkMetadataRef.current,
+      transport_mode: benchmarkMetadataRef.current.transport_mode ?? benchmarkMetadataRef.current.outputTransportMode ?? "unknown",
+      provider: benchmarkMetadataRef.current.provider ?? "unknown",
+      model: benchmarkMetadataRef.current.model ?? "unknown",
+      browser: browser.name,
+      browser_version: browser.version ?? "unknown",
+      operating_system: operatingSystem,
+      device,
+      session_id: conversation.id,
+      capture_id: benchmarkIdentity.captureId,
+      export_id: benchmarkIdentity.exportId,
+      independent_sessions: 1,
+      completed_turns: benchmarkTurnsRef.current.length,
+      test_datetime: benchmarkIdentity.generatedAt,
+      audio_configuration: benchmarkMetadataRef.current.latencyConfig ?? "unknown",
+    };
+    await api<void>(`/api/conversations/${conversation.id}/benchmark/turns`, {
+      method: "POST",
+      body: JSON.stringify({ conversation_id: conversation.id, capture_id: benchmarkIdentity.captureId, export_id: benchmarkIdentity.exportId, generated_at: benchmarkIdentity.generatedAt, turn_id: turnId, turn_timestamp: turnTimestamp, metadata, turn }),
+    });
   }
 
-  function end() { send({ type: "close" }); cleanup(); void api<Conversation>(`/api/conversations/${conversation.id}/end`, { method: "POST", body: JSON.stringify({ duration_seconds: seconds }) }).then(onDone).catch(() => onDone(conversation)); }
-  const orderedLatencies = [...latencies].sort((a, b) => a - b); const percentile = (p: number) => orderedLatencies.length ? orderedLatencies[Math.ceil(p * orderedLatencies.length) - 1] : 0; return <div className="page conversation-page"><div className="conversation-header"><div><p className="eyebrow">{conversation.mode === "ielts" ? `IELTS Speaking · ${examState}` : conversation.topic}</p><h1>{conversation.mode === "ielts" ? "The speaking test." : "Stay curious."}</h1></div><button className="quiet-button" onClick={end}>End session</button></div><div className="session-meta"><span className={connected ? "live-dot" : ""}>● {status}</span><span>{examRemaining !== null ? `${examRemaining}s` : `${Math.floor(seconds / 60).toString().padStart(2, "0")} : ${(seconds % 60).toString().padStart(2, "0")}`}</span></div>{latestLatency && <details className="latency-panel"><summary>Voice latency - {latencies.length} completed turns</summary><p>TTFT {latestLatency.ttft?.toFixed(0) ?? "-"} ms - first audio {latestLatency.firstAudio?.toFixed(0) ?? "-"} ms - playback start {latestLatency.playbackStart?.toFixed(0) ?? "-"} ms - complete {latestLatency.playbackComplete?.toFixed(0) ?? "-"} ms</p>{latestBackendLatency && <p>Backend first Gemini chunk {typeof latestBackendLatency.endOfSpeechToFirstAudioMs === "number" ? latestBackendLatency.endOfSpeechToFirstAudioMs.toFixed(0) : "-"} ms - first chunk sent {typeof latestBackendLatency.endOfSpeechToFirstAudioSentMs === "number" ? latestBackendLatency.endOfSpeechToFirstAudioSentMs.toFixed(0) : "-"} ms - generation complete {typeof latestBackendLatency.audioGenerationCompleteMs === "number" ? latestBackendLatency.audioGenerationCompleteMs.toFixed(0) : "-"} ms</p>}{latencies.length > 0 && <small>Complete playback avg { (latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(0) } ms - min {Math.min(...latencies).toFixed(0)} ms - max {Math.max(...latencies).toFixed(0)} ms - P50 {percentile(0.5).toFixed(0)} ms - P95 {percentile(0.95).toFixed(0)} ms</small>}<button className="quiet-button" disabled={!benchmarkTurns.length} onClick={downloadLatencyBenchmark}>Download latency benchmark JSON</button></details>}<div className="transcript-panel">{lines.length === 0 ? <div className="empty-transcript"><span>◌</span><p>Take your time.<br />Your conversation will unfold here.</p></div> : lines.map((line, index) => <div className={`transcript-line ${line.role}`} key={`${line.role}-${index}`}><small>{line.role === "user" ? "YOU" : "EXAMINER"}</small><p>{line.text}</p></div>)}</div><div className="conversation-controls"><button className={recording ? "record-button active" : "record-button"} onClick={recording ? finishRecording : beginRecording}>{recording ? "Finish & respond" : "Speak"}</button><span>{connected ? "Press Speak to start, then Finish & respond when done" : "Connecting..."}</span></div></div>;
+  async function retrySaveBenchmarkTurn(turn: CapturedLatencyTurn, turnId: string, turnTimestamp: string) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try { await saveBenchmarkTurn(turn, turnId, turnTimestamp); return; }
+      catch (reason) {
+        if (attempt === 2) throw reason;
+        await new Promise((resolve) => window.setTimeout(resolve, 500 * (attempt + 1)));
+      }
+    }
+  }
+
+  async function end() {
+    await benchmarkSaveQueueRef.current;
+    if (unsavedBenchmarkTurnsRef.current.length) {
+      setStatus("The latest latency update is not saved yet. Keep the conversation open and retry.");
+      return;
+    }
+    send({ type: "close" }); cleanup();
+    void api<Conversation>(`/api/conversations/${conversation.id}/end`, { method: "POST", body: JSON.stringify({ duration_seconds: seconds }) }).then(onDone).catch(() => onDone(conversation));
+  }
+  const orderedLatencies = [...latencies].sort((a, b) => a - b); const percentile = (p: number) => orderedLatencies.length ? orderedLatencies[Math.ceil(p * orderedLatencies.length) - 1] : 0; return <div className="page conversation-page"><div className="conversation-header"><div><p className="eyebrow">{conversation.mode === "ielts" ? `IELTS Speaking · ${examState}` : conversation.topic}</p><h1>{conversation.mode === "ielts" ? "The speaking test." : "Stay curious."}</h1></div><button className="quiet-button" onClick={end}>End session</button></div><div className="session-meta"><span className={connected ? "live-dot" : ""}>● {status}</span><span>{examRemaining !== null ? `${examRemaining}s` : `${Math.floor(seconds / 60).toString().padStart(2, "0")} : ${(seconds % 60).toString().padStart(2, "0")}`}</span></div>{latestLatency && <details className="latency-panel"><summary>Voice latency - {latencies.length} completed turns</summary><p>TTFT {latestLatency.ttft?.toFixed(0) ?? "-"} ms - first audio {latestLatency.firstAudio?.toFixed(0) ?? "-"} ms - playback start {latestLatency.playbackStart?.toFixed(0) ?? "-"} ms - complete {latestLatency.playbackComplete?.toFixed(0) ?? "-"} ms</p>{latestBackendLatency && <p>Backend first Gemini chunk {typeof latestBackendLatency.endOfSpeechToFirstAudioMs === "number" ? latestBackendLatency.endOfSpeechToFirstAudioMs.toFixed(0) : "-"} ms - first chunk sent {typeof latestBackendLatency.endOfSpeechToFirstAudioSentMs === "number" ? latestBackendLatency.endOfSpeechToFirstAudioSentMs.toFixed(0) : "-"} ms - generation complete {typeof latestBackendLatency.audioGenerationCompleteMs === "number" ? latestBackendLatency.audioGenerationCompleteMs.toFixed(0) : "-"} ms</p>}{latencies.length > 0 && <small>Complete playback avg { (latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(0) } ms - min {Math.min(...latencies).toFixed(0)} ms - max {Math.max(...latencies).toFixed(0)} ms - P50 {percentile(0.5).toFixed(0)} ms - P95 {percentile(0.95).toFixed(0)} ms</small>}</details>}<div className="transcript-panel">{lines.length === 0 ? <div className="empty-transcript"><span>◌</span><p>Take your time.<br />Your conversation will unfold here.</p></div> : lines.map((line, index) => <div className={`transcript-line ${line.role}`} key={`${line.role}-${index}`}><small>{line.role === "user" ? "YOU" : "EXAMINER"}</small><p>{line.text}</p></div>)}</div><div className="conversation-controls"><button className={recording ? "record-button active" : "record-button"} onClick={recording ? finishRecording : beginRecording}>{recording ? "Finish & respond" : "Speak"}</button><span>{connected ? "Press Speak to start, then Finish & respond when done" : "Connecting..."}</span></div></div>;
 }
 
 function EvaluationView({ evaluationId, practiceAttemptId, onStartPractice }: { evaluationId: string; practiceAttemptId: string | null; onStartPractice: (attempt: PracticeAttempt) => void }) {
@@ -330,13 +489,30 @@ function ProgressView() {
 
 function HistoryView({ onSelect }: { onSelect: (conversation: Conversation) => void }) {
   const [items, setItems] = useState<Conversation[]>([]);
-  useEffect(() => { api<Conversation[]>("/api/conversations").then(setItems).catch(() => setItems([])); }, []);
+  const [benchmarks, setBenchmarks] = useState<Record<string, BenchmarkDocument | null>>({});
+  useEffect(() => {
+    api<Conversation[]>("/api/conversations").then(async (conversations) => {
+      setItems(conversations);
+      const saved = await Promise.all(conversations.map(async (conversation) => {
+        try { return [conversation.id, await api<BenchmarkDocument | null>(`/api/conversations/${conversation.id}/benchmark`)] as const; }
+        catch { return [conversation.id, null] as const; }
+      }));
+      setBenchmarks(Object.fromEntries(saved));
+    }).catch(() => setItems([]));
+  }, []);
+  async function downloadBenchmark(conversationId: string) {
+    const response = await fetch(`${apiBase}/api/conversations/${conversationId}/benchmark/download`, { credentials: "include" });
+    if (!response.ok) throw new Error("Could not download benchmark export");
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a"); link.href = url; link.download = `benchmark-${conversationId}.json`; link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
   async function remove(item: Conversation) {
     if (!window.confirm(`Delete “${item.topic}”? This cannot be undone.`)) return;
     await api<void>(`/api/conversations/${item.id}`, { method: "DELETE" });
     setItems((current) => current.filter((candidate) => candidate.id !== item.id));
   }
-  return <div className="page"><div className="page-heading"><div><p className="eyebrow">Your archive</p><h1>Conversations.</h1></div><span>{items.length} sessions</span></div>{items.length === 0 ? <div className="empty-state-large"><strong>No conversations yet.</strong><p>Your first thoughtful exchange will live here.</p></div> : <div className="history-list">{items.map((item) => <div className="history-item" key={item.id}><button onClick={() => onSelect(item)}><span className="history-date">{new Date(item.started_at).toLocaleDateString()}</span><strong>{item.topic}</strong><span>{item.mode === "ielts" ? "IELTS" : item.mode === "practice" ? "Practice" : item.duration_seconds ? `${Math.ceil(item.duration_seconds / 60)} min` : "In progress"}</span><span>→</span></button><button className="history-delete" aria-label={`Delete ${item.topic}`} onClick={() => void remove(item)}>Delete</button></div>)}</div>}</div>;
+  return <div className="page"><div className="page-heading"><div><p className="eyebrow">Your archive</p><h1>Conversations.</h1></div><span>{items.length} sessions</span></div>{items.length === 0 ? <div className="empty-state-large"><strong>No conversations yet.</strong><p>Your first thoughtful exchange will live here.</p></div> : <div className="history-list">{items.map((item) => <div className="history-item" key={item.id}><button onClick={() => onSelect(item)}><span className="history-date">{new Date(item.started_at).toLocaleDateString()}</span><strong>{item.topic}</strong><span>{item.mode === "ielts" ? "IELTS" : item.mode === "practice" ? "Practice" : item.duration_seconds ? `${Math.ceil(item.duration_seconds / 60)} min` : "In progress"}</span><span>→</span></button><button className="history-delete" aria-label={`Delete ${item.topic}`} onClick={() => void remove(item)}>Delete</button>{benchmarks[item.id] && <button className="quiet-button" onClick={() => void downloadBenchmark(item.id)}>Download Benchmark</button>}</div>)}</div>}</div>;
 }
 
 function ProfileView({ user, onSaved }: { user: User; onSaved: (user: User) => void }) { const [name, setName] = useState(user.display_name); const [saved, setSaved] = useState(false); async function save() { const updated = await api<User>("/api/auth/me", { method: "PATCH", body: JSON.stringify({ ...user.preferences, display_name: name }) }); onSaved(updated); setSaved(true); } return <div className="page narrow-page"><p className="eyebrow">Your account</p><h1>Profile.</h1><div className="form-section"><label>Display name<input value={name} onChange={(event) => { setName(event.target.value); setSaved(false); }} /></label><label>Email<input value={user.email} disabled /></label><button className="primary-button" onClick={save}>{saved ? "Saved" : "Save profile"}</button></div></div>; }

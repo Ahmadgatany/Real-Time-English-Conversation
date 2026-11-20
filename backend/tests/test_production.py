@@ -42,6 +42,15 @@ def test_production_config_rejects_default_secret(monkeypatch) -> None:
         get_settings()
 
 
+def test_audio_transport_mode_defaults_to_incremental_and_accepts_buffered(monkeypatch) -> None:
+    monkeypatch.delenv("AUDIO_TRANSPORT_MODE", raising=False)
+    assert get_settings().audio_transport_mode == "incremental"
+    monkeypatch.setenv("AUDIO_TRANSPORT_MODE", "buffered")
+    assert get_settings().audio_transport_mode == "buffered"
+    monkeypatch.setenv("AUDIO_TRANSPORT_MODE", "invalid")
+    assert get_settings().audio_transport_mode == "incremental"
+
+
 def test_access_tokens_round_trip() -> None:
     settings = get_settings()
     token = create_access_token("user-id", settings)

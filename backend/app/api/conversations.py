@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -17,6 +18,7 @@ from app.api.schemas import (
 from app.db.models import Conversation, Message, SessionStat, User
 from app.db.models import PracticeAttempt
 from app.services.evaluation.engine import EvaluationEngine
+from app.services.benchmark_exports import append_turn, get_document
 
 router = APIRouter(prefix="/api", tags=["conversations"])
 
@@ -78,6 +80,43 @@ async def get_conversation(
     session: AsyncSession = Depends(db_session),
 ) -> Conversation:
     return await owned_conversation(conversation_id, user, session)
+
+
+@router.post("/conversations/{conversation_id}/benchmark/turns")
+async def append_benchmark_turn(
+    conversation_id: str,
+    payload: dict = Body(...),
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(db_session),
+) -> dict:
+    await owned_conversation(conversation_id, user, session)
+    return await append_turn(conversation_id, payload, session)
+
+
+@router.get("/conversations/{conversation_id}/benchmark")
+async def benchmark_document(
+    conversation_id: str,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(db_session),
+) -> dict | None:
+    await owned_conversation(conversation_id, user, session)
+    return await get_document(conversation_id, session)
+
+
+@router.get("/conversations/{conversation_id}/benchmark/download")
+async def download_benchmark_document(
+    conversation_id: str,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(db_session),
+) -> JSONResponse:
+    await owned_conversation(conversation_id, user, session)
+    document = await get_document(conversation_id, session)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Benchmark export not found")
+    return JSONResponse(
+        document,
+        headers={"Content-Disposition": f'attachment; filename="benchmark-{conversation_id}.json"'},
+    )
 
 
 @router.delete("/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)

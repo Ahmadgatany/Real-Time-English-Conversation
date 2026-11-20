@@ -73,4 +73,22 @@ describe("PcmStreamPlayer", () => {
     expect(sources[0].stopped).toBe(true);
     expect(complete).not.toHaveBeenCalled();
   });
+
+  it("recovers with a fresh stream after cancelling the previous stream", async () => {
+    const { context, sources } = fakeContext();
+    const complete = vi.fn();
+    const player = new PcmStreamPlayer(context, { onPlaybackStart: vi.fn(), onPlaybackComplete: complete });
+    player.start();
+    await player.append(0, new Blob([new Uint8Array([1, 0])]));
+    player.stop();
+    player.start();
+    await player.append(0, new Blob([new Uint8Array([2, 0])]));
+    player.finish();
+
+    expect(sources).toHaveLength(2);
+    expect(sources[0].stopped).toBe(true);
+    expect(sources[1].startedAt).not.toBeNull();
+    sources[1].end();
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
 });

@@ -62,6 +62,8 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+.coverage.*
 *.egg-info/
 htmlcov/
 site-packages/
