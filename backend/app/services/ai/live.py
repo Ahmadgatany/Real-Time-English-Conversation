@@ -64,6 +64,19 @@ class GeminiLiveSession:
     async def end_activity(self) -> None:
         await self._send({"realtimeInput": {"activityEnd": {}}})
 
+    async def restore_context(self, messages: list[dict[str, str]]) -> None:
+        """Seed a newly opened Live session with the saved text history."""
+        turns = [
+            {
+                "role": "model" if message.get("role") == "assistant" else "user",
+                "parts": [{"text": message.get("content", "")}],
+            }
+            for message in messages[-12:]
+            if message.get("content", "").strip()
+        ]
+        if turns:
+            await self._send({"clientContent": {"turns": turns, "turnComplete": False}})
+
     async def _send(self, payload: dict[str, Any]) -> None:
         if self._socket is None:
             raise GeminiProviderError("Gemini Live session is not connected.")

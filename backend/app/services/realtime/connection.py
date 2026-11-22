@@ -51,6 +51,7 @@ class RealtimeConnection:
         self.persistent_conversation = persistent_conversation
         self.session_factory = session_factory
         self.redis = redis
+        self.message_sequence = 0
         self.session: ConversationSession | None = None
         self.audio_buffer = bytearray()
         self.content_type = "audio/webm"
@@ -64,6 +65,8 @@ class RealtimeConnection:
         self.buffered_live_audio_chunks: list[bytes] = []
         self.live_transcript = ""
         self.live_response_text = ""
+        self.live_input_audio = bytearray()
+        self.live_failed = False
         self.turn_started_at: float | None = None
         self.turn_started_wall: float | None = None
         self.turn_first_text_at: float | None = None
@@ -84,6 +87,7 @@ class RealtimeConnection:
         if self.persistent_conversation and self.persistent_conversation.messages:
             for message in sorted(self.persistent_conversation.messages, key=lambda item: item.sequence):
                 self.session.add_message(message.role, message.text)
+            self.message_sequence = max(message.sequence for message in self.persistent_conversation.messages) + 1
             logger.info("Recovered realtime session messages=%d", len(self.session.messages))
         transport = "live_pcm" if await self._start_live_if_enabled() else "legacy_turns"
         logger.info("Realtime session ready mode=%s transport=%s", self.mode, transport)
@@ -117,7 +121,21 @@ class RealtimeConnection:
                     break
                 if message.get("bytes") is not None:
                     if self.live_session:
-                        await self.live_session.send_audio(message["bytes"])
+                        self.live_input_audio.extend(message["bytes"])
+                        if len(self.live_input_audio) > self.settings.max_audio_bytes:
+                            self.live_input_audio.clear()
+                            await self._recover_live_failure()
+                            continue
+                        try:
+                            await self.live_session.send_audio(message["bytes"])
+                        except Exception:
+                            logger.exception("Gemini Live input send failed")
+                            metrics.increment("realtime.live.failures")
+                            await self._recover_live_failure()
+                    elif self.live_failed:
+                        # Ignore frames from a client that has not received the
+                        # legacy transport switch yet.
+                        continue
                     else:
                         self.audio_buffer.extend(message["bytes"])
                         if len(self.audio_buffer) > self.settings.max_audio_bytes:
@@ -135,6 +153,7 @@ class RealtimeConnection:
             self.audio_buffer.clear()
             self.live_transcript = ""
             self.live_response_text = ""
+            self.live_input_audio.clear()
             self.live_audio_open = False
             self.buffered_live_audio_chunks.clear()
             if self.exam_timer_task:
@@ -156,6 +175,8 @@ class RealtimeConnection:
             await self._cancel_processing(send_event=True)
             self.audio_buffer.clear()
             self.content_type = event.get("contentType", "audio/webm")
+            if self.live_session is None:
+                self.live_failed = False
             if self.live_session:
                 await self.live_session.start_activity()
                 await self._cache_session_state("listening")
@@ -187,6 +208,8 @@ class RealtimeConnection:
                 ),
             )
             await self.live_session.connect()
+            if self.session:
+                await self.live_session.restore_context(self.session.messages)
             self.live_receiver_task = asyncio.create_task(self._receive_live_events())
             return True
         except Exception as error:
@@ -263,16 +286,46 @@ class RealtimeConnection:
         except Exception:
             logger.exception("Gemini Live receive loop failed")
             metrics.increment("realtime.live.failures")
-            self.buffered_live_audio_chunks.clear()
-            if self.audio_transport_mode == "buffered" and self.live_audio_open:
-                try:
-                    await self._end_live_audio_stream(interrupted=True)
-                except Exception:
-                    logger.debug("Unable to close partial buffered PCM response", exc_info=True)
-                await self.websocket.send_json({"type": "response_interrupted"})
-            await self._send_error("Live audio connection was interrupted. Please try again.")
+            await self._recover_live_failure()
         finally:
             self.buffered_live_audio_chunks.clear()
+
+    async def _recover_live_failure(self) -> None:
+        """Drop the failed Live transport and process captured input via legacy."""
+        if self.live_failed:
+            return
+        self.live_failed = True
+        live, self.live_session = self.live_session, None
+        self.buffered_live_audio_chunks.clear()
+        had_audio = bool(self.live_input_audio)
+        if self.live_audio_open:
+            try:
+                await self._end_live_audio_stream(interrupted=True)
+            except Exception:
+                logger.debug("Unable to close failed Live audio stream", exc_info=True)
+        self.live_audio_open = False
+        try:
+            await self.websocket.send_json({"type": "response_interrupted"})
+            if live and hasattr(live, "close"):
+                try:
+                    await live.close()
+                except Exception:
+                    logger.debug("Failed Live session close raised during recovery", exc_info=True)
+            await self.websocket.send_json({"type": "transport_changed", "transport": "legacy"})
+            await self.websocket.send_json({
+                "type": "error",
+                "message": "Live voice disconnected. Switching to backup voice." if had_audio else "Live voice disconnected. Switching to backup voice; please repeat your last turn.",
+            })
+        except Exception:
+            logger.debug("Could not notify client about Live recovery", exc_info=True)
+        pcm = bytes(self.live_input_audio)
+        self.live_input_audio.clear()
+        self.live_transcript = ""
+        self.live_response_text = ""
+        if pcm and self.session:
+            self.audio_buffer = bytearray(pcm)
+            self.content_type = "audio/pcm;rate=16000"
+            self.processing_task = asyncio.create_task(self._process_utterance())
 
     async def _flush_buffered_live_audio(self) -> None:
         chunks = self.buffered_live_audio_chunks
@@ -307,14 +360,26 @@ class RealtimeConnection:
         transcript, response = self.live_transcript.strip(), self.live_response_text.strip()
         self.live_transcript = ""
         self.live_response_text = ""
-        if transcript:
-            self.session.add_message("user", transcript) if self.session else None
-            await self.websocket.send_json({"type": "transcript", "text": transcript})
-            asyncio.create_task(self._persist_message("user", transcript))
-        if response:
-            self.session.add_message("assistant", response) if self.session else None
-            await self.websocket.send_json({"type": "assistant_text", "text": response})
-            asyncio.create_task(self._persist_message("assistant", response))
+        self.live_input_audio.clear()
+        try:
+            if transcript:
+                if self.session:
+                    self.session.add_message("user", transcript)
+                await self._persist_message("user", transcript)
+                await self.websocket.send_json({"type": "transcript", "text": transcript})
+            if response:
+                if self.session:
+                    self.session.add_message("assistant", response)
+                await self._persist_message("assistant", response)
+                await self.websocket.send_json({"type": "assistant_text", "text": response})
+        except Exception:
+            logger.exception("Could not persist completed Live turn")
+            await self._send_error("The completed turn could not be saved. Please reconnect before continuing.")
+            try:
+                await self.websocket.close(code=1011)
+            except Exception:
+                logger.debug("Could not close socket after Live persistence failure", exc_info=True)
+            return
         await self.websocket.send_json({"type": "ready"})
         await self._send_latency_report()
         await self._cache_session_state("ready")
@@ -583,9 +648,10 @@ class RealtimeConnection:
                 conversation_id=self.persistent_conversation.id,
                 role=role,
                 text=text,
-                sequence=len(self.session.messages) if self.session else 0,
+                sequence=self.message_sequence,
             ))
             await session.commit()
+            self.message_sequence += 1
 
     async def _persist_usage(self, operation: str, *, input_tokens: int = 0, output_tokens: int = 0, characters: int = 0, stt_seconds: int = 0) -> None:
         if not self.persistent_conversation or not self.session_factory:

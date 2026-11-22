@@ -97,7 +97,8 @@ class GeminiProvider:
         return "".join(part.get("text", "") for part in parts).strip()
 
     async def transcribe(self, audio: bytes, content_type: str) -> str:
-        mime_type = content_type.split(";", 1)[0].strip().lower() or "audio/webm"
+        normalized_type = content_type.strip().lower() or "audio/webm"
+        mime_type = "audio/pcm;rate=16000" if normalized_type.startswith("audio/pcm") else normalized_type.split(";", 1)[0]
         logger.info("Gemini transcription request bytes=%d content_type=%s", len(audio), mime_type)
         metrics.increment("gemini.transcription.requests")
         payload = {

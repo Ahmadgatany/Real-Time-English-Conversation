@@ -6,6 +6,8 @@ import json
 import pytest
 
 from app.core.config import Settings
+from app.services.ai.live import GeminiLiveSession
+from app.services.ai.providers import GeminiProvider
 from app.services.realtime.connection import RealtimeConnection
 from app.services.sessions.manager import SessionManager
 
@@ -41,6 +43,9 @@ class FakeLiveSession:
 
     async def connect(self) -> None:
         pass
+
+    async def restore_context(self, messages: list[dict[str, str]]) -> None:
+        self.restored_messages = messages
 
     async def start_activity(self) -> None:
         self.activity_events.append("start")
@@ -189,6 +194,136 @@ def test_buffered_cancellation_and_receiver_error_discard_audio() -> None:
     assert not any(kind == "bytes" for kind, _ in error_sent)
     assert any(payload.get("type") == "error" for kind, payload in error_sent if kind == "json")
     assert error_connection.buffered_live_audio_chunks == []
+    assert error_connection.live_failed is True
+    assert error_connection.live_session is None
+    assert any(payload.get("type") == "transport_changed" and payload.get("transport") == "legacy" for kind, payload in error_sent if kind == "json")
+
+
+def test_live_failure_stops_transport_and_discards_partial_transcript() -> None:
+    class FallbackProvider(FakeProvider):
+        async def transcribe(self, audio: bytes, content_type: str) -> str:
+            assert audio == b"\x10\x00\x11\x00"
+            assert content_type == "audio/pcm;rate=16000"
+            return "I like Cairo."
+
+        async def respond_stream(self, _messages):
+            yield "What do you like about it?"
+
+        async def synthesize(self, _text):
+            yield b"backup-audio"
+
+    class BrokenLiveSession(FakeLiveSession):
+        async def receive(self) -> AsyncIterator[dict]:
+            yield audio_event(b"\x01\x00")
+            raise RuntimeError("simulated Live disconnect")
+
+    async def scenario() -> tuple[list[tuple[str, object]], RealtimeConnection]:
+        websocket = FakeWebSocket()
+        connection = RealtimeConnection(websocket, SessionManager(), FallbackProvider())
+        connection.session = connection.session_manager.create()
+        connection.live_session = BrokenLiveSession([])
+        connection.live_input_audio.extend(b"\x10\x00\x11\x00")
+        await connection._receive_live_events()
+        await connection.processing_task
+        return websocket.sent, connection
+
+    sent, connection = asyncio.run(scenario())
+    events = [payload for kind, payload in sent if kind == "json"]
+    assert connection.live_session is None and connection.live_failed
+    assert connection.live_input_audio == bytearray()
+    assert any(event.get("type") == "audio_end" and event.get("interrupted") for event in events)
+    assert any(event.get("type") == "transport_changed" and event.get("transport") == "legacy" for event in events)
+    assert any(event.get("type") == "transcript" and event.get("text") == "I like Cairo." for event in events)
+    assert any(event.get("type") == "audio_start" and event.get("mimeType") == "audio/wav" for event in events)
+
+
+def test_fallback_accepts_a_new_legacy_recording_after_live_failure() -> None:
+    async def scenario() -> RealtimeConnection:
+        connection = RealtimeConnection(FakeWebSocket(), SessionManager(), FakeProvider())
+        connection.live_failed = True
+        await connection._handle_event({"type": "audio_start", "contentType": "audio/webm"})
+        return connection
+
+    connection = asyncio.run(scenario())
+    assert connection.live_failed is False
+    assert connection.content_type == "audio/webm"
+
+
+def test_live_context_restore_sends_saved_history_without_requesting_a_reply() -> None:
+    class Socket:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send(self, value: str) -> None:
+            self.sent.append(value)
+
+    async def scenario() -> list[dict]:
+        live = GeminiLiveSession(Settings(), system_instruction="Be concise.")
+        socket = Socket()
+        live._socket = socket
+        await live.restore_context([
+            {"role": "user", "content": "I visited Cairo."},
+            {"role": "assistant", "content": "What did you enjoy?"},
+        ])
+        return [json.loads(value) for value in socket.sent]
+
+    payloads = asyncio.run(scenario())
+    assert payloads == [{"clientContent": {"turns": [
+        {"role": "user", "parts": [{"text": "I visited Cairo."}]},
+        {"role": "model", "parts": [{"text": "What did you enjoy?"}]},
+    ], "turnComplete": False}}]
+
+
+def test_pcm_fallback_keeps_its_sample_rate_in_transcription_request(monkeypatch) -> None:
+    captured = {}
+
+    async def generate(_model: str, payload: dict) -> dict:
+        captured.update(payload)
+        return {"candidates": [{"content": {"parts": [{"text": "hello"}]}}]}
+
+    provider = GeminiProvider(Settings())
+    monkeypatch.setattr(provider, "_generate", generate)
+    assert asyncio.run(provider.transcribe(b"\x00\x00", "audio/pcm;rate=16000")) == "hello"
+    assert captured["contents"][0]["parts"][1]["inline_data"]["mime_type"] == "audio/pcm;rate=16000"
+
+
+def test_completed_live_turn_is_committed_in_order_before_ready() -> None:
+    class Store:
+        def __init__(self) -> None:
+            self.messages = []
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        def add(self, message) -> None:
+            self.messages.append(message)
+
+        async def commit(self) -> None:
+            return None
+
+    store = Store()
+
+    async def scenario() -> tuple[list[tuple[str, object]], list]:
+        websocket = FakeWebSocket()
+        connection = RealtimeConnection(websocket, SessionManager(), FakeProvider())
+        connection.session = connection.session_manager.create()
+        connection.persistent_conversation = type("ConversationRef", (), {"id": "conversation-1"})()
+        connection.session_factory = lambda: store
+        connection.live_transcript = "I like Cairo."
+        connection.live_response_text = "What do you like about it?"
+        await connection._complete_live_turn()
+        return websocket.sent, store.messages
+
+    sent, saved = asyncio.run(scenario())
+    assert [(message.role, message.text, message.sequence) for message in saved] == [
+        ("user", "I like Cairo.", 0),
+        ("assistant", "What do you like about it?", 1),
+    ]
+    event_types = [payload.get("type") for kind, payload in sent if kind == "json"]
+    assert event_types.index("transcript") < event_types.index("assistant_text") < event_types.index("ready")
 
 
 def test_buffered_mode_uses_the_same_live_session_and_incremental_input(monkeypatch) -> None:
