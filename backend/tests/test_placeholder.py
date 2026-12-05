@@ -1,12 +1,12 @@
-from collections.abc import AsyncIterator
 import asyncio
+from collections.abc import AsyncIterator
 
 from fastapi.testclient import TestClient
 
 from app import main
 from app.core.config import Settings
-from app.services.sessions.manager import ConversationSession, SessionManager
 from app.services.realtime.connection import RealtimeConnection
+from app.services.sessions.manager import ConversationSession, SessionManager
 
 
 class FakeProvider:
@@ -59,8 +59,7 @@ def test_health_endpoint() -> None:
 
 def test_websocket_processes_audio_turn(monkeypatch) -> None:
     monkeypatch.setattr(main, "ai_provider", FakeProvider())
-    with TestClient(main.app) as client:
-        with client.websocket_connect("/ws/conversation") as websocket:
+    with TestClient(main.app) as client, client.websocket_connect("/ws/conversation") as websocket:
             assert websocket.receive_json()["type"] == "session_ready"
             websocket.send_json({"type": "audio_start", "contentType": "audio/webm"})
             websocket.send_bytes(b"audio")

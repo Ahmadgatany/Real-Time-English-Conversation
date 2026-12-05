@@ -1,13 +1,13 @@
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from scripts.save_latency_benchmark import (
+    _metadata_for_export,
     create_comparison_summary,
     create_run,
     discover_runs,
     hash_turns,
-    _metadata_for_export,
     save_export,
     summarize,
 )
@@ -57,7 +57,7 @@ def test_save_export_creates_unique_files_and_keeps_baseline_unchanged(tmp_path:
     export_path = tmp_path / "export.json"
     export_path.write_text(json.dumps({"completed_turns": [{"frontend_playback_complete_ms": 100}]}), encoding="utf-8")
     monkeypatch.setattr(benchmark, "BASELINE_PATH", baseline_path)
-    fixed_time = datetime(2026, 10, 30, tzinfo=timezone.utc)
+    fixed_time = datetime(2026, 10, 30, tzinfo=UTC)
 
     first = save_export(export_path, now=fixed_time, runs_path=tmp_path / "runs")
     second = save_export(export_path, now=fixed_time, runs_path=tmp_path / "runs")
@@ -178,7 +178,7 @@ def test_explicit_import_metadata_overrides_unknown_values(tmp_path: Path, monke
     monkeypatch.setattr(benchmark, "BASELINE_PATH", baseline_path)
     paths = save_export(
         export_path,
-        now=datetime(2026, 11, 7, tzinfo=timezone.utc),
+        now=datetime(2026, 11, 7, tzinfo=UTC),
         runs_path=tmp_path / "runs",
         metadata_overrides={"browser": "Firefox", "independent_sessions": 2, "audio_configuration": {"sample_rate_hz": 24000}},
     )

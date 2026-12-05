@@ -4,26 +4,40 @@ version = "0.1.0"
 description = "FastAPI service for the English speaking platform"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi",
-    "uvicorn[standard]",
-    "httpx",
-    "sqlalchemy",
-    "aiosqlite",
-    "PyJWT",
-    "email-validator",
-    "redis",
-    "websockets>=15.0",
+    "alembic==1.20.1",
+    "fastapi==0.163.2",
+    "uvicorn[standard]==0.52.4",
+    "httpx==0.28.1",
+    "sqlalchemy==2.0.52",
+    "aiosqlite==0.22.1",
+    "asyncpg==0.31.0",
+    "PyJWT==2.14.0",
+    "email-validator==2.3.0",
+    "python-dotenv==1.2.4",
+    "pydantic==2.13.5",
+    "redis==8.1.0",
+    "websockets==17.1",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest",
-    "httpx",
-    "ruff"
+    "pytest==9.1.1",
+    "ruff==0.16.7",
 ]
+
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint.per-file-ignores]
+# FastAPI evaluates Depends/Body defaults as route declarations, not at request time.
+"app/api/*.py" = ["B008"]

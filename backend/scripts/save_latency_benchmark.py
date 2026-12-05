@@ -2,14 +2,13 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
 import json
 import math
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
-
 
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE_PATH = ROOT / "benchmarks" / "latency" / "baseline.json"
@@ -200,7 +199,8 @@ def discover_runs(runs_path: Path) -> list[dict[str, Any]]:
     for path in sorted(runs_path.glob("run-*.json")):
         saved = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(saved, dict) or not isinstance(saved.get("metric_statistics"), dict):
-            raise ValueError(f"Saved run has no aggregated metric statistics: {path}")
+            # The file exists but does not match the required saved-run shape.
+            raise ValueError(f"Saved run has no aggregated metric statistics: {path}")  # noqa: TRY004
         turns = saved.get("turns")
         turns = turns if isinstance(turns, list) and all(isinstance(turn, dict) for turn in turns) else None
         metadata = saved.get("metadata", {})
@@ -568,7 +568,7 @@ def save_export(
 ) -> tuple[Path, Path, Path]:
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     export = json.loads(export_path.read_text(encoding="utf-8"))
-    timestamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    timestamp = (now or datetime.now(UTC)).astimezone(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
     prior_runs = discover_runs(runs_path)
     run, _ = create_run(export, baseline, timestamp, prior_runs, metadata_overrides)
     latest = {

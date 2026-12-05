@@ -1,5 +1,5 @@
-from collections.abc import AsyncIterator
 import asyncio
+from collections.abc import AsyncIterator
 
 from app.core.config import Settings
 from app.services.conversation.engine import ConversationEngine

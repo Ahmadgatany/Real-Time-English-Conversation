@@ -1,13 +1,13 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, JSON
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class Base(DeclarativeBase):
@@ -38,6 +38,8 @@ class Conversation(Base):
     duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     feedback: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    exam_config: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    exam_state: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     user: Mapped[User] = relationship(back_populates="conversations")
     messages: Mapped[list["Message"]] = relationship(back_populates="conversation", cascade="all, delete-orphan")
     statistics: Mapped["SessionStat | None"] = relationship(back_populates="conversation", cascade="all, delete-orphan", uselist=False)

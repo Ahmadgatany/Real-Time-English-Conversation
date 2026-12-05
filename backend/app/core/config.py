@@ -1,5 +1,14 @@
-from dataclasses import dataclass
 import os
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+from dotenv import load_dotenv
+
+
+# Load the backend's local settings regardless of the process working directory.
+# Existing process environment variables keep precedence over values in the file.
+load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
 
 @dataclass(frozen=True)
@@ -15,6 +24,7 @@ class Settings:
     gemini_transcribe_model: str = "gemini-3.5-transcribe-live"
     gemini_live_voice: str = "Kore"
     cors_origins: tuple[str, ...] = ("http://localhost:3000",)
+    allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1", "testserver")
     max_audio_bytes: int = 15 * 1024 * 1024
     max_response_chars: int = 240
     response_pause_ms: int = 240
@@ -40,16 +50,66 @@ class Settings:
 
 
 def get_settings() -> Settings:
-    environment = os.getenv("ENVIRONMENT", "development")
+    environment = os.getenv("ENVIRONMENT", "development").strip().lower()
+    if environment not in {"development", "test", "production"}:
+        raise RuntimeError("ENVIRONMENT must be development, test, or production")
     default_secret = "change-me-in-local-env-with-at-least-32-bytes"
     jwt_secret = os.getenv("JWT_SECRET", default_secret)
-    if environment == "production" and jwt_secret == default_secret:
-        raise RuntimeError("JWT_SECRET must be configured in production")
     origins = tuple(
         origin.strip()
         for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
         if origin.strip()
     )
+    allowed_hosts = tuple(
+        host.strip()
+        for host in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,testserver").split(",")
+        if host.strip()
+    )
+    secure_cookies = os.getenv("SECURE_COOKIES", "true" if environment == "production" else "false").lower() == "true"
+    require_websocket_auth = os.getenv("REQUIRE_WEBSOCKET_AUTH", "false").lower() == "true"
+    database_url = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./conversation.db")
+    redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    if environment == "production":
+        if not os.getenv("GEMINI_API_KEY", "").strip():
+            raise RuntimeError("GEMINI_API_KEY must be configured in production")
+        if (
+            jwt_secret == default_secret
+            or len(jwt_secret.encode()) < 32
+            or len(set(jwt_secret)) < 8
+            or jwt_secret.lower().startswith(("replace-with", "change-me", "your-secret"))
+        ):
+            raise RuntimeError("JWT_SECRET must be a unique random value of at least 32 bytes in production")
+        if not secure_cookies:
+            raise RuntimeError("SECURE_COOKIES must be true in production")
+        if not require_websocket_auth:
+            raise RuntimeError("REQUIRE_WEBSOCKET_AUTH must be true in production")
+        parsed_origins = [urlparse(origin) for origin in origins]
+        if not origins or any(
+            origin.scheme != "https"
+            or not origin.netloc
+            or origin.username is not None
+            or origin.password is not None
+            or origin.path not in {"", "/"}
+            or origin.query
+            or origin.fragment
+            or origin.hostname in {"localhost", "127.0.0.1", "0.0.0.0"}
+            for origin in parsed_origins
+        ):
+            raise RuntimeError("CORS_ORIGINS must contain only explicit HTTPS origins in production")
+        if not allowed_hosts or any(
+            host in {"*", "localhost", "127.0.0.1", "testserver"}
+            or "/" in host
+            or "*" in host
+            or " " in host
+            for host in allowed_hosts
+        ):
+            raise RuntimeError("ALLOWED_HOSTS must contain explicit production hostnames")
+        if not database_url.startswith("postgresql+asyncpg://"):
+            raise RuntimeError("DATABASE_URL must use the supported postgresql+asyncpg driver in production")
+        if not os.getenv("REDIS_URL"):
+            raise RuntimeError("REDIS_URL must be explicitly configured in production")
+        if urlparse(redis_url).scheme != "rediss":
+            raise RuntimeError("REDIS_URL must use TLS (rediss://) in production")
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
@@ -66,6 +126,7 @@ def get_settings() -> Settings:
         gemini_transcribe_model=os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe-live"),
         gemini_live_voice=os.getenv("GEMINI_LIVE_VOICE", os.getenv("GEMINI_TTS_VOICE", "Kore")),
         cors_origins=origins or ("http://localhost:3000",),
+        allowed_hosts=allowed_hosts or ("localhost", "127.0.0.1", "testserver"),
         max_audio_bytes=int(os.getenv("MAX_AUDIO_BYTES", str(15 * 1024 * 1024))),
         max_response_chars=int(os.getenv("MAX_RESPONSE_CHARS", "240")),
         response_pause_ms=int(os.getenv("RESPONSE_PAUSE_MS", "240")),
@@ -76,13 +137,13 @@ def get_settings() -> Settings:
         ielts_part3_questions=int(os.getenv("IELTS_PART3_QUESTIONS", "4")),
         ielts_preparation_seconds=int(os.getenv("IELTS_PREPARATION_SECONDS", "60")),
         ielts_long_turn_seconds=int(os.getenv("IELTS_LONG_TURN_SECONDS", "120")),
-        database_url=os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./conversation.db"),
-        redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        database_url=database_url,
+        redis_url=redis_url,
         jwt_secret=jwt_secret,
         access_token_minutes=int(os.getenv("ACCESS_TOKEN_MINUTES", str(60 * 24 * 7))),
         environment=environment,
-        secure_cookies=os.getenv("SECURE_COOKIES", "true" if environment == "production" else "false").lower() == "true",
-        require_websocket_auth=os.getenv("REQUIRE_WEBSOCKET_AUTH", "false").lower() == "true",
+        secure_cookies=secure_cookies,
+        require_websocket_auth=require_websocket_auth,
         request_rate_limit=int(os.getenv("REQUEST_RATE_LIMIT", "120")),
         request_rate_window_seconds=int(os.getenv("REQUEST_RATE_WINDOW_SECONDS", "60")),
         gemini_timeout_seconds=float(os.getenv("GEMINI_TIMEOUT_SECONDS", "60")),

@@ -1,13 +1,13 @@
-import base64
 import asyncio
+import base64
+import json
+import logging
+import time
+import wave
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from io import BytesIO
-import json
-import logging
 from typing import Protocol
-import wave
-import time
 
 import httpx
 
@@ -58,11 +58,10 @@ class GeminiProvider:
                     )
                 metrics.increment("gemini.generate.requests")
                 metrics.observe("gemini.generate.latency", elapsed(started))
-                if response.status_code == 429 or response.status_code in {500, 502, 503, 504}:
-                    if attempt < self.settings.gemini_max_retries:
-                        metrics.increment("gemini.generate.retries")
-                        await asyncio.sleep(min(2 ** attempt, 8))
-                        continue
+                if (response.status_code == 429 or response.status_code in {500, 502, 503, 504}) and attempt < self.settings.gemini_max_retries:
+                    metrics.increment("gemini.generate.retries")
+                    await asyncio.sleep(min(2 ** attempt, 8))
+                    continue
                 self._raise_for_status(response)
                 return response.json()
             except (httpx.TimeoutException, httpx.NetworkError) as error:

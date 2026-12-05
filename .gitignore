@@ -45,6 +45,8 @@ benchmarks/latency/latency-export-*.json
 # Node
 node_modules/
 .next/
+frontend/test-results/
+frontend/playwright-report/
 out/
 dist/
 build/

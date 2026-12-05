@@ -1,7 +1,6 @@
-import asyncio
 
-from app.services.sessions.manager import SessionManager
 from app.core.observability import Metrics
+from app.services.sessions.manager import SessionManager
 
 
 def test_metrics_snapshot_includes_latency_percentiles() -> None:

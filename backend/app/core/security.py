@@ -1,7 +1,7 @@
-from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import os
+from datetime import UTC, datetime, timedelta
 
 import jwt
 
@@ -24,7 +24,7 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def create_access_token(user_id: str, settings: Settings) -> str:
-    expires = datetime.now(timezone.utc) + timedelta(minutes=settings.access_token_minutes)
+    expires = datetime.now(UTC) + timedelta(minutes=settings.access_token_minutes)
     return jwt.encode({"sub": user_id, "exp": expires}, settings.jwt_secret, algorithm="HS256")
 
 

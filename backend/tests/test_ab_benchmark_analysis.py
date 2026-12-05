@@ -1,8 +1,7 @@
 import importlib.util
 import json
-from pathlib import Path
 import sys
-
+from pathlib import Path
 
 MODULE_PATH = Path(__file__).resolve().parents[2] / "benchmarks" / "latency" / "ab_analysis" / "analyze_ab_experiments.py"
 SPEC = importlib.util.spec_from_file_location("ab_analysis", MODULE_PATH)

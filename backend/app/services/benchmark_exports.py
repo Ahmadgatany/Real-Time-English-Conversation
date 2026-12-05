@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -26,7 +26,7 @@ def _require_uuid(value: Any, label: str) -> str:
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _legacy_document(conversation_id: str) -> dict[str, Any] | None:
@@ -150,7 +150,7 @@ async def append_turn(
                     BenchmarkDocument.conversation_id == conversation_id,
                     BenchmarkDocument.version == row.version,
                 )
-                .values(document=updated, version=row.version + 1, updated_at=datetime.now(timezone.utc))
+                .values(document=updated, version=row.version + 1, updated_at=datetime.now(UTC))
             )
             if result.rowcount == 1:
                 await session.commit()

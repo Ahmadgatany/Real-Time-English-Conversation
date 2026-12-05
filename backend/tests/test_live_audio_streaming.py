@@ -1,7 +1,7 @@
 import asyncio
 import base64
-from collections.abc import AsyncIterator
 import json
+from collections.abc import AsyncIterator
 
 import pytest
 

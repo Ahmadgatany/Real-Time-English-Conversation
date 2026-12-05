@@ -6,6 +6,12 @@ import { MAX_RECONNECT_ATTEMPTS, reconnectDelay } from "./reconnect-policy";
 import { createBenchmarkId } from "./benchmark-ids";
 import { BufferedPcmOutput } from "./buffered-pcm-output";
 import { actualOutputTransportMode } from "./benchmark-metadata";
+import { canRecordIELTSAnswer, formatIELTSProgress } from "./ielts-progress";
+import { formatIELTSBand, formatIELTSParts, requestIELTSReportPdfDownload } from "./ielts-report";
+import { buildIELTSSetup, formatIELTSTimer, getIELTSRecordAction, getIELTSStatus, toggleIELTSPartSelection } from "./ielts-ui";
+import { getIELTSHistoryAction, getIELTSHistoryViewState, getIELTSSessionDestination } from "./ielts-navigation";
+import { resolveServiceUrls } from "./service-urls";
+import { elapsedSeconds, formatElapsedTime, MAX_GENERAL_SESSION_SECONDS, parseUtcTimestamp } from "./conversation-timer";
 
 type CapturedLatencyTurn = {
   end_of_speech_to_first_text_ms: number | null;
@@ -26,17 +32,26 @@ type CapturedLatencyTurn = {
 type User = { id: string; email: string; display_name: string; preferences: Preferences };
 type Preferences = { voice: string; speaking_style: string; auto_start: boolean };
 type Topic = { id: string; title: string; description: string; prompt: string };
-type Conversation = { id: string; topic: string; mode: "general" | "ielts" | "practice"; started_at: string; ended_at: string | null; duration_seconds: number; summary: string | null; feedback: Record<string, unknown> };
-type Evaluation = { id: string; conversation_id: string; scores: Record<string, number>; metrics: Record<string, unknown>; feedback: { strengths: string[]; weaknesses: string[]; examples: string[]; estimate_notice: string }; recommendations: string[]; coach_exercises: Exercise[]; is_ai_estimate: boolean; created_at: string };
+type ExamSetup = { mode: "full_mock" | "practice"; parts: number[]; topics: Record<string, string> };
+type ExamCueCard = { topic: string; prompt: string; points: string[] };
+type Conversation = { id: string; topic: string; mode: "general" | "ielts" | "practice"; started_at: string; ended_at: string | null; duration_seconds: number; summary: string | null; feedback: Record<string, unknown>; exam_config?: ExamSetup | null };
+type CriterionFeedback = { band_estimate: number | null; explanation: string; strengths: string[]; improvements: string[]; examples: string[]; evidence_available?: boolean };
+type Evaluation = { id: string; conversation_id: string; scores: Record<string, number | null>; metrics: Record<string, unknown>; feedback: { strengths: string[]; weaknesses: string[]; examples: string[]; estimate_notice: string; criteria?: Record<string, CriterionFeedback>; overall_band_available?: boolean }; recommendations: string[]; coach_exercises: Exercise[]; is_ai_estimate: boolean; created_at: string };
+type IELTSHistoryItem = { conversation_id: string; started_at: string; ended_at: string | null; mode: "full_mock" | "practice"; parts: number[]; status: "active" | "completed" | "incomplete"; evaluation_status: "not_ready" | "pending" | "available"; overall_band: number | null };
+type IELTSReportEvaluation = { scores: Record<string, number | null>; feedback: { estimate_notice?: string; criteria?: Record<string, CriterionFeedback> }; recommendations: string[]; is_ai_estimate: boolean };
+type IELTSReport = { conversation_id: string; started_at: string; ended_at: string | null; duration_seconds: number; mode: "full_mock" | "practice"; parts: number[]; status: "completed" | "incomplete"; evaluation_status: "not_ready" | "pending" | "available"; evaluation: IELTSReportEvaluation | null; answers: Array<{ part: number; question: string; answer: string }> };
 type Exercise = { skill: string; prompt: string; target_duration_seconds: number };
 type PracticeAttempt = { id: string; conversation_id: string; evaluation_id: string; skill: string; prompt: string; target_duration_seconds: number; transcript: string; metrics: Record<string, number>; comparison: { improvements?: string[]; remaining_weaknesses?: string[] } };
 type Progress = { score_history: Array<{ created_at: string; scores: Record<string, number>; kind: string }>; trends: Record<string, { latest: number | null; change: number }>; recurring_weaknesses: string[]; recommended_next: Exercise; cost: { total_usd: number; records: number } };
 type Line = { role: "user" | "assistant"; text: string };
 type BenchmarkDocument = { schema_version: number; conversation_id: string; generated_at: string; updated_at?: string; metadata: Record<string, unknown> & { capture_id: string; export_id: string }; completed_turns: CapturedLatencyTurn[]; turn_ids: string[]; turn_timestamps: string[] };
-type View = "home" | "conversation" | "evaluation" | "progress" | "history" | "profile" | "settings";
+type View = "home" | "ielts_setup" | "conversation" | "incomplete" | "evaluation" | "ielts_report" | "progress" | "history" | "profile" | "settings";
 
-const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-const websocketBase = process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000/ws/conversation";
+const { apiBase, websocketBase } = resolveServiceUrls({
+  production: process.env.NODE_ENV === "production",
+  apiUrl: process.env.NEXT_PUBLIC_API_URL,
+  websocketUrl: process.env.NEXT_PUBLIC_WS_URL,
+});
 
 async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(`${apiBase}${path}`, { ...options, credentials: "include", headers: { "Content-Type": "application/json", ...options.headers } });
@@ -51,13 +66,20 @@ export default function HomePage() {
   const [history, setHistory] = useState<Conversation[]>([]);
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null);
   const [evaluationId, setEvaluationId] = useState<string | null>(null);
+  const [evaluationPractice, setEvaluationPractice] = useState(false);
+  const [reportConversationId, setReportConversationId] = useState<string | null>(null);
   const [practiceAttemptId, setPracticeAttemptId] = useState<string | null>(null);
+  const ieltsStartPendingRef = useRef(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    Promise.all([api<User>("/api/auth/me"), api<Topic[]>("/api/topics")])
-      .then(([currentUser, availableTopics]) => { setUser(currentUser); setTopics(availableTopics); })
+    Promise.all([api<User>("/api/auth/me"), api<Topic[]>("/api/topics"), api<Conversation | null>("/api/conversations/active-ielts"), api<Conversation | null>("/api/conversations/active-general")])
+      .then(([currentUser, availableTopics, activeExam, activeGeneral]) => {
+        setUser(currentUser);
+        setTopics(availableTopics);
+        if (activeExam || activeGeneral) { setActiveConversation(activeExam ?? activeGeneral); setView("conversation"); }
+      })
       .catch(() => undefined)
       .finally(() => setLoading(false));
   }, []);
@@ -68,16 +90,39 @@ export default function HomePage() {
     setView("home");
   }
 
-  async function startConversation(topic: string, mode: "general" | "ielts" = "general") {
+  async function authenticated(currentUser: User) {
+    setUser(currentUser);
     try {
-      const conversation = await api<Conversation>("/api/conversations", { method: "POST", body: JSON.stringify({ topic, mode }) });
+      const activeExam = await api<Conversation | null>("/api/conversations/active-ielts");
+      const activeGeneral = await api<Conversation | null>("/api/conversations/active-general");
+      if (activeExam || activeGeneral) { setActiveConversation(activeExam ?? activeGeneral); setView("conversation"); }
+    } catch { /* A signed-in user can still use the rest of the application. */ }
+  }
+
+  async function startConversation(topic: string, mode: "general" | "ielts" = "general", exam_config?: ExamSetup) {
+    if (mode === "ielts" && ieltsStartPendingRef.current) return;
+    if (mode === "ielts") ieltsStartPendingRef.current = true;
+    try {
+      if (mode === "ielts") {
+        const activeExam = await api<Conversation | null>("/api/conversations/active-ielts");
+        if (activeExam) { setActiveConversation(activeExam); setView("conversation"); return; }
+      }
+      const conversation = await api<Conversation>("/api/conversations", { method: "POST", body: JSON.stringify({ topic, mode, exam_config }) });
       setActiveConversation(conversation);
       setView("conversation");
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not start conversation"); }
+    } catch (reason) {
+      if (mode === "ielts") {
+        const activeExam = await api<Conversation | null>("/api/conversations/active-ielts").catch(() => null);
+        if (activeExam) { setActiveConversation(activeExam); setView("conversation"); return; }
+      }
+      setError(reason instanceof Error ? reason.message : "Could not start conversation");
+    } finally {
+      if (mode === "ielts") ieltsStartPendingRef.current = false;
+    }
   }
 
   if (loading) return <main className="app-loading">Loading your space...</main>;
-  if (!user) return <AuthScreen onAuthenticated={setUser} />;
+  if (!user) return <AuthScreen onAuthenticated={authenticated} />;
 
   return (
     <main className="app-shell">
@@ -94,13 +139,16 @@ export default function HomePage() {
         <button className="sign-out" onClick={signOut}>Sign out</button>
       </aside>
       <section className="app-content">
-        <header className="topbar"><span>{view === "evaluation" ? "IELTS evaluation" : view === "progress" ? "Progress" : view === "conversation" && activeConversation?.mode === "ielts" ? "IELTS Speaking" : "General conversation"}</span><span className="user-chip">{user.display_name.slice(0, 1).toUpperCase()}</span></header>
+        <header className="topbar"><span>{view === "ielts_report" ? "IELTS exam report" : view === "evaluation" ? "Evaluation" : view === "progress" ? "Progress" : view === "conversation" && activeConversation?.mode === "ielts" ? "IELTS Speaking" : "General conversation"}</span><span className="user-chip">{user.display_name.slice(0, 1).toUpperCase()}</span></header>
         {error && <div className="notice error">{error}<button onClick={() => setError("")}>Dismiss</button></div>}
-        {view === "home" && <HomeView user={user} topics={topics} onStart={startConversation} onHistory={() => setView("history")} />}
-        {view === "conversation" && activeConversation && <ConversationView conversation={activeConversation} onDone={(finished) => { if (finished.mode === "ielts") { setEvaluationId(finished.id); setView("evaluation"); } else if (finished.mode === "practice") { setView("evaluation"); } else { setView("history"); } setActiveConversation(null); }} />}
-        {view === "evaluation" && evaluationId && <EvaluationView evaluationId={evaluationId} practiceAttemptId={practiceAttemptId} onStartPractice={(attempt) => { setPracticeAttemptId(attempt.id); setActiveConversation({ id: attempt.conversation_id, topic: attempt.prompt, mode: "practice", started_at: new Date().toISOString(), ended_at: null, duration_seconds: 0, summary: null, feedback: {} }); setView("conversation"); }} />}
+        {view === "home" && <HomeView user={user} topics={topics} onStart={(topic, mode) => mode === "ielts" ? setView("ielts_setup") : startConversation(topic, mode)} onHistory={() => setView("history")} />}
+        {view === "ielts_setup" && <IELTSSetupView onBack={() => setView("home")} onStart={(setup) => startConversation(setup.mode === "full_mock" ? "IELTS Full Mock" : "IELTS Part Practice", "ielts", setup)} />}
+        {view === "incomplete" && activeConversation && <div className="page"><p className="eyebrow">IELTS attempt · incomplete</p><h1>This session ended early.</h1><p>Your attempt is saved as incomplete. It is not a completed Full Mock and has no overall mock band.</p><button className="quiet-button" onClick={() => { setActiveConversation(null); setView("history"); }}>Back to history</button><button className="primary-button" onClick={() => setView("ielts_setup")}>Start a new IELTS session</button></div>}
+        {view === "conversation" && activeConversation && <ConversationView conversation={activeConversation} onDone={(finished) => { const destination = getIELTSSessionDestination(finished.mode, finished.mode === "ielts" ? finished.feedback.completed === true : finished.ended_at !== null); if (destination === "report") { setReportConversationId(finished.id); setEvaluationId(finished.id); setEvaluationPractice(finished.exam_config?.mode === "practice"); setView("ielts_report"); } else if (destination === "evaluation") { setView("evaluation"); } else { setView("history"); } setActiveConversation(null); }} />}
+        {view === "evaluation" && evaluationId && <EvaluationView evaluationId={evaluationId} isPractice={evaluationPractice} practiceAttemptId={practiceAttemptId} onStartPractice={(attempt) => { setPracticeAttemptId(attempt.id); setActiveConversation({ id: attempt.conversation_id, topic: attempt.prompt, mode: "practice", started_at: new Date().toISOString(), ended_at: null, duration_seconds: 0, summary: null, feedback: {} }); setView("conversation"); }} />}
+        {view === "ielts_report" && reportConversationId && <IELTSReportView conversationId={reportConversationId} onBack={() => setView("history")} />}
         {view === "progress" && <ProgressView />}
-        {view === "history" && <HistoryView onSelect={(conversation) => { if (conversation.mode === "ielts" && conversation.ended_at) { setEvaluationId(conversation.id); setView("evaluation"); } else { setActiveConversation(conversation); setView("conversation"); } }} />}
+        {view === "history" && <HistoryView onSelect={(item) => { if (getIELTSHistoryAction(item.status) === "report") { setReportConversationId(item.conversation_id); setEvaluationId(item.conversation_id); setEvaluationPractice(item.mode === "practice"); setView("ielts_report"); } else { void api<Conversation>(`/api/conversations/${item.conversation_id}`).then((conversation) => { setActiveConversation(conversation); setView("conversation"); }).catch((reason) => setError(reason instanceof Error ? reason.message : "Could not resume this IELTS session")); } }} onSelectConversation={(conversation) => { setActiveConversation(conversation); setView("conversation"); }} />}
         {view === "profile" && <ProfileView user={user} onSaved={setUser} />}
         {view === "settings" && <SettingsView user={user} onSaved={setUser} />}
       </section>
@@ -120,11 +168,18 @@ function AuthScreen({ onAuthenticated }: { onAuthenticated: (user: User) => void
 }
 
 function HomeView({ user, topics, onStart, onHistory }: { user: User; topics: Topic[]; onStart: (topic: string, mode?: "general" | "ielts") => void; onHistory: () => void }) {
-  return <div className="page"><div className="hero-row"><div><p className="eyebrow">Good to see you, {user.display_name.split(" ")[0]}</p><h1>What would you<br /><i>like to talk about?</i></h1></div><div className="hero-note">Your English gets better<br />one real conversation at a time.</div></div><section className="start-panel"><div><span className="panel-kicker">START A SESSION</span><h2>Choose your mode.</h2><p>Practice freely or take a timed IELTS speaking exam.</p></div><div><button className="free-button" onClick={() => onStart("Free Conversation", "general")}>General conversation <span>↗</span></button><button className="free-button" onClick={() => onStart("IELTS Speaking", "ielts")}>IELTS Speaking exam <span>↗</span></button></div></section><div className="section-heading"><h2>Suggested topics</h2><button onClick={onHistory}>View history →</button></div><div className="topic-grid">{topics.map((topic) => <button className="topic-card" key={topic.id} onClick={() => onStart(topic.title, "general")}><span className="topic-number">0{topics.indexOf(topic) + 1}</span><strong>{topic.title}</strong><p>{topic.description}</p><span className="topic-arrow">↗</span></button>)}</div><div className="future-strip"><span>AVAILABLE NOW</span><strong>IELTS Speaking exam</strong><strong>General conversation</strong><em>Choose a mode above to begin.</em></div></div>;
+  return <div className="page"><div className="hero-row"><div><p className="eyebrow">Good to see you, {user.display_name.split(" ")[0]}</p><h1>What would you<br /><i>like to talk about?</i></h1></div><div className="hero-note">Your English gets better<br />one real conversation at a time.</div></div><section className="start-panel"><div><span className="panel-kicker">START A SESSION</span><h2>Choose your mode.</h2><p>Practice freely or take a timed IELTS speaking exam.</p></div><div><button className="free-button" onClick={() => onStart("Free Conversation", "general")}>General conversation <span>↗</span></button><button className="free-button" onClick={() => onStart("IELTS Speaking", "ielts")}>IELTS Speaking <span>↗</span></button></div></section><div className="section-heading"><h2>Suggested topics</h2><button onClick={onHistory}>View history →</button></div><div className="topic-grid">{topics.map((topic) => <button className="topic-card" key={topic.id} onClick={() => onStart(topic.title, "general")}><span className="topic-number">0{topics.indexOf(topic) + 1}</span><strong>{topic.title}</strong><p>{topic.description}</p><span className="topic-arrow">↗</span></button>)}</div><div className="future-strip"><span>AVAILABLE NOW</span><strong>IELTS Speaking</strong><strong>General conversation</strong><em>Choose a mode above to begin.</em></div></div>;
+}
+
+function IELTSSetupView({ onBack, onStart }: { onBack: () => void; onStart: (setup: ExamSetup) => Promise<void> | void }) {
+  const [mode, setMode] = useState<ExamSetup["mode"]>("full_mock"); const [parts, setParts] = useState<number[]>([1, 2, 3]); const [topics, setTopics] = useState<Record<string, string>>({ "1": "daily_life", "2": "learn_skill", "3": "learn_skill" }); const [starting, setStarting] = useState(false);
+  function togglePart(part: number) { setParts((current) => toggleIELTSPartSelection(current, part)); }
+  return <div className="page ielts-setup-page"><p className="eyebrow">IELTS Speaking setup</p><h1>Choose your session.</h1><p>Full Mock follows Parts 1, 2 and 3. Practice lets you select one or more parts and runs them in the order shown.</p><section className="start-panel"><div><h2>Session type</h2><button className="free-button" aria-pressed={mode === "full_mock"} onClick={() => { setMode("full_mock"); setParts([1, 2, 3]); }}>Full Mock Test</button><button className="free-button" aria-pressed={mode === "practice"} onClick={() => { setMode("practice"); setParts([1]); }}>Practice Mode</button></div><fieldset className="exam-parts"><legend>Parts</legend>{[1, 2, 3].map((part) => <label key={part}><input type="checkbox" disabled={mode === "full_mock" || starting} checked={parts.includes(part)} onChange={() => togglePart(part)} /> Part {part}</label>)}</fieldset></section>{mode === "practice" && <section className="start-panel"><div><h2>Topics</h2><p>Choose a topic for each selected part.</p></div><div className="exam-topics">{parts.includes(1) && <label>Part 1 topic <select value={topics["1"]} disabled={starting} onChange={(event) => setTopics({ ...topics, "1": event.target.value })}><option value="daily_life">Daily life</option><option value="home">Home</option><option value="free_time">Free time</option></select></label>}{parts.includes(2) && <label>Part 2 cue card <select value={topics["2"]} disabled={starting} onChange={(event) => setTopics({ ...topics, "2": event.target.value })}><option value="learn_skill">Learning a skill</option><option value="memorable_place">A memorable place</option><option value="useful_object">A useful object</option></select></label>}{parts.includes(3) && <label>Part 3 topic <select value={topics["3"]} disabled={starting} onChange={(event) => setTopics({ ...topics, "3": event.target.value })}><option value="learn_skill">Learning</option><option value="memorable_place">Places and travel</option><option value="useful_object">Objects and buying</option></select></label>}</div></section>}<section><h2>Before you start</h2><ul><li>The examiner asks one question at a time and gives no coaching during the test.</li><li>Part 2 includes one minute to prepare and up to two minutes to speak.</li><li>Feedback appears after this session. Practice feedback is not an official overall IELTS band.</li></ul><button className="quiet-button" disabled={starting} onClick={onBack}>Back</button><button className="primary-button" disabled={!parts.length || starting} onClick={async () => { setStarting(true); await onStart(buildIELTSSetup(mode, parts, topics)); setStarting(false); }}>{starting ? "Starting…" : `Start ${mode === "full_mock" ? "Full Mock" : "Practice"}`}</button></section></div>;
 }
 
 function ConversationView({ conversation, onDone }: { conversation: Conversation; onDone: (conversation: Conversation) => void }) {
-  const [connected, setConnected] = useState(false); const [recording, setRecording] = useState(false); const [status, setStatus] = useState("Preparing your conversation"); const [lines, setLines] = useState<Line[]>([]); const [seconds, setSeconds] = useState(0); const [examState, setExamState] = useState("START"); const [examDeadline, setExamDeadline] = useState<number | null>(null); const [examRemaining, setExamRemaining] = useState<number | null>(null);
+  const startedAtRef = useRef(parseUtcTimestamp(conversation.started_at) || Date.now());
+  const [connected, setConnected] = useState(false); const [recording, setRecording] = useState(false); const [status, setStatus] = useState("Preparing your conversation"); const [sessionUnavailable, setSessionUnavailable] = useState(false); const [lines, setLines] = useState<Line[]>([]); const [seconds, setSeconds] = useState(() => conversation.mode === "general" ? elapsedSeconds(startedAtRef.current) : 0); const [examState, setExamState] = useState("START"); const [examDeadline, setExamDeadline] = useState<number | null>(null); const [examRemaining, setExamRemaining] = useState<number | null>(null); const [examPosition, setExamPosition] = useState<{ position: number; count: number } | null>(null); const [examCueCard, setExamCueCard] = useState<ExamCueCard | null>(null); const [examPromptPending, setExamPromptPending] = useState(false);
   const [latencies, setLatencies] = useState<number[]>([]); const [latestLatency, setLatestLatency] = useState<{ ttft?: number; firstAudio?: number; playbackStart?: number; playbackComplete?: number } | null>(null);
   const [latestBackendLatency, setLatestBackendLatency] = useState<Record<string, unknown> | null>(null);
   const [benchmarkTurns, setBenchmarkTurns] = useState<CapturedLatencyTurn[]>([]);
@@ -135,11 +190,16 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
   const benchmarkSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const unsavedBenchmarkTurnsRef = useRef<Array<{ turn: CapturedLatencyTurn; turnId: string; turnTimestamp: string }>>([]);
   const [bufferedPcmOutput] = useState(() => new BufferedPcmOutput());
+  const microphoneDeniedRef = useRef(false);
   const bufferedPcmRef = useRef(false);
-  const socketRef = useRef<WebSocket | null>(null); const streamRef = useRef<MediaStream | null>(null); const microphoneRequestRef = useRef<Promise<MediaStream> | null>(null); const recorderRef = useRef<MediaRecorder | null>(null); const audioContextRef = useRef<AudioContext | null>(null); const audioSourceRef = useRef<AudioBufferSourceNode | null>(null); const audioQueueRef = useRef<Blob[]>([]); const audioPlayingRef = useRef(false); const playbackPendingRef = useRef(false); const audioGenerationRef = useRef(0); const browserSpeechRef = useRef(false); const chunksRef = useRef<Blob[]>([]); const responseChunksRef = useRef<Blob[]>([]); const lastAssistantTextRef = useRef(""); const responseMimeRef = useRef("audio/wav"); const startedAtRef = useRef(Date.now()); const connectionAttemptRef = useRef(0); const reconnectTimerRef = useRef<number | null>(null); const stableConnectionTimerRef = useRef<number | null>(null); const reconnectAttemptsRef = useRef(0); const endedRef = useRef(false); const liveTransportRef = useRef(false); const recordingRef = useRef(false); const liveActivityRef = useRef(false); const pcmSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set()); const nextPcmStartRef = useRef(0); const liveAudioEndedRef = useRef(false); const captureSourceRef = useRef<MediaStreamAudioSourceNode | null>(null); const captureNodeRef = useRef<ScriptProcessorNode | null>(null); const clientTurnStartRef = useRef<number | null>(null); const firstAudioReceivedRef = useRef<number | null>(null); const turnTextAtRef = useRef<number | null>(null); const playbackStartedRef = useRef(false); const pcmStreamPlayerRef = useRef<PcmStreamPlayer | null>(null); const streamingPcmRef = useRef(false); const pendingPcmSequenceRef = useRef<number | null>(null); const activePcmStreamIdRef = useRef<number | null>(null); const nextClientPcmSequenceRef = useRef(0); const previousClientAudioAtRef = useRef<number | null>(null); const currentTurnRef = useRef<{ start: number; firstText?: number; firstAudio?: number; playbackStart?: number; playbackComplete?: number; chunkIntervals: number[]; backend?: Record<string, unknown> } | null>(null); const benchmarkMetadataRef = useRef<Record<string, unknown>>({});
+  const socketRef = useRef<WebSocket | null>(null); const activeExamPromptIdRef = useRef<string | null>(null); const examStateRef = useRef("START"); const streamRef = useRef<MediaStream | null>(null); const microphoneRequestRef = useRef<Promise<MediaStream> | null>(null); const recorderRef = useRef<MediaRecorder | null>(null); const audioContextRef = useRef<AudioContext | null>(null); const audioSourceRef = useRef<AudioBufferSourceNode | null>(null); const audioQueueRef = useRef<Blob[]>([]); const audioPlayingRef = useRef(false); const playbackPendingRef = useRef(false); const audioGenerationRef = useRef(0); const browserSpeechRef = useRef(false); const chunksRef = useRef<Blob[]>([]); const responseChunksRef = useRef<Blob[]>([]); const lastAssistantTextRef = useRef(""); const responseMimeRef = useRef("audio/wav"); const connectionAttemptRef = useRef(0); const reconnectTimerRef = useRef<number | null>(null); const stableConnectionTimerRef = useRef<number | null>(null); const reconnectAttemptsRef = useRef(0); const endedRef = useRef(false); const endingRef = useRef(false); const liveTransportRef = useRef(false); const recordingRef = useRef(false); const liveActivityRef = useRef(false); const pcmSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set()); const nextPcmStartRef = useRef(0); const liveAudioEndedRef = useRef(false); const captureSourceRef = useRef<MediaStreamAudioSourceNode | null>(null); const captureNodeRef = useRef<ScriptProcessorNode | null>(null); const clientTurnStartRef = useRef<number | null>(null); const firstAudioReceivedRef = useRef<number | null>(null); const turnTextAtRef = useRef<number | null>(null); const playbackStartedRef = useRef(false); const pcmStreamPlayerRef = useRef<PcmStreamPlayer | null>(null); const streamingPcmRef = useRef(false); const pendingPcmSequenceRef = useRef<number | null>(null); const activePcmStreamIdRef = useRef<number | null>(null); const nextClientPcmSequenceRef = useRef(0); const previousClientAudioAtRef = useRef<number | null>(null); const currentTurnRef = useRef<{ start: number; firstText?: number; firstAudio?: number; playbackStart?: number; playbackComplete?: number; chunkIntervals: number[]; backend?: Record<string, unknown> } | null>(null); const benchmarkMetadataRef = useRef<Record<string, unknown>>({});
   useEffect(() => {
     endedRef.current = false;
-    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - startedAtRef.current) / 1000)), 1000);
+    const updateElapsed = () => setSeconds(conversation.mode === "general"
+      ? elapsedSeconds(startedAtRef.current)
+      : Math.floor((Date.now() - startedAtRef.current) / 1000));
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
     const attempt = ++connectionAttemptRef.current;
     benchmarkReadyRef.current = api<BenchmarkDocument | null>(`/api/conversations/${conversation.id}/benchmark`).then((document) => {
       if (document) {
@@ -158,11 +218,21 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       if (!socketRef.current) setStatus("Benchmark history could not be loaded; saving is paused to protect its original IDs.");
       return null;
     });
-    void start(attempt, false);
+    api<{ messages: Array<{ role: string; text: string; sequence: number }> }>(`/api/conversations/${conversation.id}`)
+      .then((saved) => {
+        if (attempt !== connectionAttemptRef.current || endedRef.current) return;
+        setLines(saved.messages
+          .filter((message): message is typeof message & { role: "user" | "assistant" } => message.role === "user" || message.role === "assistant")
+          .sort((left, right) => left.sequence - right.sequence)
+          .map((message) => ({ role: message.role, text: message.text })));
+        void start(attempt, false);
+      })
+      .catch(() => { if (attempt === connectionAttemptRef.current && !endedRef.current) void start(attempt, false); });
     return () => { window.clearInterval(timer); connectionAttemptRef.current += 1; cleanup(); };
   }, []);
   useEffect(() => { if (!examDeadline) { setExamRemaining(null); return; } const update = () => setExamRemaining(Math.max(0, Math.ceil((examDeadline - Date.now()) / 1000))); update(); const timer = window.setInterval(update, 250); return () => window.clearInterval(timer); }, [examDeadline]);
-  async function start(attempt: number, acquireMicrophone = true) { try { if (attempt !== connectionAttemptRef.current || endedRef.current) return; if (acquireMicrophone && !streamRef.current) { let request = microphoneRequestRef.current; if (!request) { request = navigator.mediaDevices.getUserMedia({ audio: true }); microphoneRequestRef.current = request; void request.catch(() => { if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; }); } const stream = await request; if (attempt !== connectionAttemptRef.current || endedRef.current) { if (endedRef.current) { stream.getTracks().forEach((track) => track.stop()); if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; } return; } streamRef.current = stream; if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; await ensureAudioContext().catch((error) => console.error("[conversation] Initial AudioContext setup failed", error)); } if (attempt !== connectionAttemptRef.current || endedRef.current) return; setStatus(reconnectAttemptsRef.current ? "Reconnecting..." : "Connecting..."); const socket = new WebSocket(`${websocketBase}?conversation_id=${conversation.id}&mode=${conversation.mode}&voice=gemini`); socketRef.current = socket; socket.binaryType = "blob"; socket.onopen = () => { if (attempt !== connectionAttemptRef.current || endedRef.current) { socket.close(); return; } if (stableConnectionTimerRef.current !== null) window.clearTimeout(stableConnectionTimerRef.current); stableConnectionTimerRef.current = window.setTimeout(() => { reconnectAttemptsRef.current = 0; stableConnectionTimerRef.current = null; }, 30000); setConnected(true); setStatus("Connected. Restoring conversation..."); }; socket.onmessage = (event) => { if (socketRef.current === socket && !endedRef.current) handleMessage(event); }; socket.onerror = () => { if (socketRef.current === socket) setStatus("Connection interrupted..."); }; socket.onclose = () => { if (socketRef.current !== socket || endedRef.current || attempt !== connectionAttemptRef.current) return; socketRef.current = null; if (stableConnectionTimerRef.current !== null) window.clearTimeout(stableConnectionTimerRef.current); stableConnectionTimerRef.current = null; setConnected(false); recordingRef.current = false; setRecording(false); liveActivityRef.current = false; const recorder = recorderRef.current; if (recorder) { recorder.ondataavailable = null; recorder.onstop = null; if (recorder.state !== "inactive") recorder.stop(); } recorderRef.current = null; captureNodeRef.current?.disconnect(); captureSourceRef.current?.disconnect(); captureNodeRef.current = null; captureSourceRef.current = null; chunksRef.current = []; responseChunksRef.current = []; currentTurnRef.current = null; clientTurnStartRef.current = null; stopAssistantAudio(); if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) { setStatus("Disconnected. Please end this session and try again."); return; } const delay = reconnectDelay(reconnectAttemptsRef.current + 1); reconnectAttemptsRef.current += 1; setStatus(`Connection lost. Reconnecting (${reconnectAttemptsRef.current}/${MAX_RECONNECT_ATTEMPTS})...`); reconnectTimerRef.current = window.setTimeout(() => { if (!endedRef.current && attempt === connectionAttemptRef.current) void start(attempt, false); }, delay); }; } catch { if (!endedRef.current && attempt === connectionAttemptRef.current) setStatus("Microphone access is required"); } }
+  useEffect(() => { if (conversation.mode === "general" && seconds >= MAX_GENERAL_SESSION_SECONDS) void end(); }, [conversation.mode, seconds]);
+  async function start(attempt: number, acquireMicrophone = true) { try { if (attempt !== connectionAttemptRef.current || endedRef.current) return; if (acquireMicrophone && !streamRef.current) { let request = microphoneRequestRef.current; if (!request) { request = navigator.mediaDevices.getUserMedia({ audio: true }); microphoneRequestRef.current = request; void request.catch(() => { if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; }); } const stream = await request; if (attempt !== connectionAttemptRef.current || endedRef.current) { if (endedRef.current) { stream.getTracks().forEach((track) => track.stop()); if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; } return; } streamRef.current = stream; if (microphoneRequestRef.current === request) microphoneRequestRef.current = null; await ensureAudioContext().catch((error) => console.error("[conversation] Initial AudioContext setup failed", error)); } if (attempt !== connectionAttemptRef.current || endedRef.current) return; setStatus(reconnectAttemptsRef.current ? "Reconnecting..." : "Connecting..."); const socket = new WebSocket(`${websocketBase}?conversation_id=${conversation.id}&mode=${conversation.mode}&voice=gemini`); socketRef.current = socket; socket.binaryType = "blob"; socket.onopen = () => { if (attempt !== connectionAttemptRef.current || endedRef.current) { socket.close(); return; } if (stableConnectionTimerRef.current !== null) window.clearTimeout(stableConnectionTimerRef.current); stableConnectionTimerRef.current = window.setTimeout(() => { reconnectAttemptsRef.current = 0; stableConnectionTimerRef.current = null; }, 30000); setConnected(true); setSessionUnavailable(false); setStatus("Connected. Restoring conversation..."); }; socket.onmessage = (event) => { if (socketRef.current === socket && !endedRef.current) handleMessage(event); }; socket.onerror = () => { if (socketRef.current === socket) setStatus("Connection interrupted..."); }; socket.onclose = (event) => { if (socketRef.current !== socket || endedRef.current || attempt !== connectionAttemptRef.current) return; socketRef.current = null; if (stableConnectionTimerRef.current !== null) window.clearTimeout(stableConnectionTimerRef.current); stableConnectionTimerRef.current = null; setConnected(false); recordingRef.current = false; setRecording(false); liveActivityRef.current = false; const recorder = recorderRef.current; if (recorder) { recorder.ondataavailable = null; recorder.onstop = null; if (recorder.state !== "inactive") recorder.stop(); } recorderRef.current = null; captureNodeRef.current?.disconnect(); captureSourceRef.current?.disconnect(); captureNodeRef.current = null; captureSourceRef.current = null; chunksRef.current = []; responseChunksRef.current = []; currentTurnRef.current = null; clientTurnStartRef.current = null; stopAssistantAudio(); if (event.code === 4412 && conversation.mode === "general") { setSeconds(MAX_GENERAL_SESSION_SECONDS); void end(); return; } if (event.code === 4410) setSessionUnavailable(true); if (event.code === 4409) { setSessionUnavailable(true); setStatus("This IELTS session is already open elsewhere or is no longer active."); return; } if (reconnectAttemptsRef.current >= MAX_RECONNECT_ATTEMPTS) { setStatus("Disconnected. Please end this session and try again."); return; } const delay = reconnectDelay(reconnectAttemptsRef.current + 1); reconnectAttemptsRef.current += 1; setStatus(`Connection lost. Reconnecting (${reconnectAttemptsRef.current}/${MAX_RECONNECT_ATTEMPTS})...`); reconnectTimerRef.current = window.setTimeout(() => { if (!endedRef.current && attempt === connectionAttemptRef.current) void start(attempt, false); }, delay); }; } catch { if (!endedRef.current && attempt === connectionAttemptRef.current) setStatus("Microphone access is required"); } }
   async function ensureAudioContext() { const context = audioContextRef.current ?? new AudioContext({ sampleRate: 16000 }); audioContextRef.current = context; if (context.state === "suspended") await context.resume(); console.info("[conversation] AudioContext ready", context.state); return context; }
   function stopAssistantAudio() { playbackPendingRef.current = false; audioGenerationRef.current += 1; audioQueueRef.current = []; responseChunksRef.current = []; audioPlayingRef.current = false; pcmStreamPlayerRef.current?.stop(); pcmStreamPlayerRef.current = null; streamingPcmRef.current = false; bufferedPcmRef.current = false; bufferedPcmOutput.clear(); pendingPcmSequenceRef.current = null; activePcmStreamIdRef.current = null; for (const pcmSource of pcmSourcesRef.current) { try { pcmSource.stop(); } catch { /* source may already have ended */ } pcmSource.disconnect(); } pcmSourcesRef.current.clear(); if ("speechSynthesis" in window) window.speechSynthesis.cancel(); browserSpeechRef.current = false; const source = audioSourceRef.current; audioSourceRef.current = null; if (source) { try { source.stop(); } catch { /* source may already have ended */ } source.disconnect(); } console.info("[conversation] assistant audio stopped"); }
   function cleanup() { endedRef.current = true; if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current); if (stableConnectionTimerRef.current !== null) window.clearTimeout(stableConnectionTimerRef.current); reconnectTimerRef.current = null; stableConnectionTimerRef.current = null; recordingRef.current = false; if (recorderRef.current) { recorderRef.current.ondataavailable = null; recorderRef.current.onstop = null; if (recorderRef.current.state !== "inactive") recorderRef.current.stop(); } recorderRef.current = null; captureNodeRef.current?.disconnect(); captureSourceRef.current?.disconnect(); captureNodeRef.current = null; captureSourceRef.current = null; streamRef.current?.getTracks().forEach((track) => track.stop()); stopAssistantAudio(); const audioContext = audioContextRef.current; audioContextRef.current = null; if (audioContext && audioContext.state !== "closed") void audioContext.close().catch(() => undefined); socketRef.current?.close(); socketRef.current = null; }
@@ -198,6 +268,7 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
   function beginRecording() {
     const stream = streamRef.current;
     if (recordingRef.current || socketRef.current?.readyState !== WebSocket.OPEN) return;
+    if (conversation.mode === "ielts" && !canRecordIELTSAnswer(examStateRef.current, activeExamPromptIdRef.current !== null)) return;
     if (!stream) {
       let request = microphoneRequestRef.current;
       if (!request) {
@@ -206,11 +277,13 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       }
       void request.then((acquired) => {
         microphoneRequestRef.current = null;
+        microphoneDeniedRef.current = false;
         if (endedRef.current) { acquired.getTracks().forEach((track) => track.stop()); return; }
         streamRef.current = acquired;
         beginRecording();
       }).catch((error) => {
         microphoneRequestRef.current = null;
+        microphoneDeniedRef.current = true;
         setStatus("Microphone access is unavailable. Check permission, then press Speak to retry.");
         console.error("[conversation] Microphone request failed", error);
       });
@@ -314,8 +387,9 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
     clientTurnStartRef.current = null;
   }
 
-  async function playNextAudio(generation: number) { if (audioPlayingRef.current || audioQueueRef.current.length === 0 || generation !== audioGenerationRef.current) return; const blob = audioQueueRef.current.shift(); if (!blob) return; audioPlayingRef.current = true; try { const context = await ensureAudioContext(); if (generation !== audioGenerationRef.current) { audioPlayingRef.current = false; return; } const buffer = await context.decodeAudioData(await blob.arrayBuffer()); if (generation !== audioGenerationRef.current) { audioPlayingRef.current = false; return; } const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination); audioSourceRef.current = source; console.info("[conversation] Playing assistant audio", { bytes: blob.size, duration: buffer.duration }); recordPlaybackStart(); source.onended = () => { if (audioSourceRef.current === source) audioSourceRef.current = null; audioPlayingRef.current = false; if (generation !== audioGenerationRef.current) return; if (audioQueueRef.current.length) void playNextAudio(generation); else { recordPlaybackComplete(); setStatus("Press Speak when you are ready."); } }; source.start(); } catch (error) { audioPlayingRef.current = false; console.error("[conversation] Audio playback failed", error); setStatus("Audio playback failed"); void playNextAudio(generation); } }
-  function speakImmediately(text: string) { if (!("speechSynthesis" in window)) { setStatus("Browser speech is unavailable"); return; } window.speechSynthesis.cancel(); const utterance = new SpeechSynthesisUtterance(text); utterance.rate = 0.98; utterance.onstart = () => { browserSpeechRef.current = true; console.info("[conversation] Browser speech started"); }; utterance.onend = () => { browserSpeechRef.current = false; setStatus("Press Speak when you are ready."); }; utterance.onerror = (error) => { browserSpeechRef.current = false; console.error("[conversation] Browser speech failed", error); }; window.speechSynthesis.speak(utterance); }
+  async function playNextAudio(generation: number) { if (audioPlayingRef.current || audioQueueRef.current.length === 0 || generation !== audioGenerationRef.current) return; const blob = audioQueueRef.current.shift(); if (!blob) return; audioPlayingRef.current = true; try { const context = await ensureAudioContext(); if (generation !== audioGenerationRef.current) { audioPlayingRef.current = false; return; } const buffer = await context.decodeAudioData(await blob.arrayBuffer()); if (generation !== audioGenerationRef.current) { audioPlayingRef.current = false; return; } const source = context.createBufferSource(); source.buffer = buffer; source.connect(context.destination); audioSourceRef.current = source; console.info("[conversation] Playing assistant audio", { bytes: blob.size, duration: buffer.duration }); recordPlaybackStart(); source.onended = () => { if (audioSourceRef.current === source) audioSourceRef.current = null; audioPlayingRef.current = false; if (generation !== audioGenerationRef.current) return; if (audioQueueRef.current.length) void playNextAudio(generation); else { recordPlaybackComplete(); acknowledgeExamPrompt(); setStatus("Press Speak when you are ready."); } }; source.start(); if (conversation.mode === "ielts" && activeExamPromptIdRef.current) setStatus("Examiner speaking..."); } catch (error) { audioPlayingRef.current = false; console.error("[conversation] Audio playback failed", error); setStatus(conversation.mode === "ielts" ? "Examiner audio failed. Read the prompt, then respond." : "Audio playback failed"); acknowledgeExamPrompt(); void playNextAudio(generation); } }
+  function acknowledgeExamPrompt(promptId: string | null = activeExamPromptIdRef.current) { if (conversation.mode !== "ielts" || promptId === null || activeExamPromptIdRef.current !== promptId) return; activeExamPromptIdRef.current = null; setExamPromptPending(false); send({ type: "exam_prompt_played", promptId }); }
+  function speakImmediately(text: string, promptId: string | null = null) { if (!("speechSynthesis" in window)) { setStatus("Examiner audio is unavailable. Read the prompt, then respond."); acknowledgeExamPrompt(promptId); return; } window.speechSynthesis.cancel(); const utterance = new SpeechSynthesisUtterance(text); utterance.rate = 0.98; browserSpeechRef.current = true; if (promptId !== null) setStatus("Examiner preparing the prompt..."); utterance.onstart = () => { browserSpeechRef.current = true; if (promptId !== null) setStatus("Examiner speaking..."); console.info("[conversation] Browser speech started"); }; utterance.onend = () => { browserSpeechRef.current = false; acknowledgeExamPrompt(promptId); setStatus("Press Speak when you are ready."); }; utterance.onerror = (error) => { browserSpeechRef.current = false; console.error("[conversation] Browser speech failed", error); if (promptId !== null) { setStatus("Examiner audio stopped. Read the prompt, then respond."); acknowledgeExamPrompt(promptId); } }; window.speechSynthesis.speak(utterance); }
   function handleMessage(event: MessageEvent) {
     if (typeof event.data !== "string") {
       const chunk = event.data instanceof Blob ? event.data : new Blob([event.data]);
@@ -353,8 +427,13 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       console.info("[conversation] Received audio chunk", chunk.size);
       return;
     }
-    const message = JSON.parse(event.data) as { type: string; text?: string; mimeType?: string; message?: string; state?: string; deadlineAt?: number | null; remainingSeconds?: number | null; mode?: string; transport?: string; provider?: string; model?: string; streamingMode?: string; outputTransportMode?: unknown; latencyConfig?: Record<string, unknown> | null; streaming?: boolean; streamId?: number; sequence?: number; sampleRateHz?: number; channels?: number; pcmFormat?: string; interrupted?: boolean; [key: string]: unknown };
+    const message = JSON.parse(event.data) as { type: string; text?: string; promptId?: string; mimeType?: string; message?: string; state?: string; deadlineAt?: number | null; remainingSeconds?: number | null; part?: number; questionPosition?: number | null; questionCount?: number | null; cueCard?: ExamCueCard | null; mode?: string; transport?: string; provider?: string; model?: string; streamingMode?: string; outputTransportMode?: unknown; latencyConfig?: Record<string, unknown> | null; streaming?: boolean; streamId?: number; sequence?: number; sampleRateHz?: number; channels?: number; pcmFormat?: string; interrupted?: boolean; [key: string]: unknown };
     console.info("[conversation] Received event", message.type);
+    if (message.type === "session_ended" && conversation.mode === "general") {
+      setSeconds(MAX_GENERAL_SESSION_SECONDS);
+      setStatus("Session ended after 20 minutes.");
+      void end();
+    }
     if (message.type === "latency_metrics") {
       setLatestBackendLatency(message);
       if (currentTurnRef.current) { currentTurnRef.current.backend = message; commitBenchmarkTurn(); }
@@ -371,20 +450,24 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       if (currentTurnRef.current) currentTurnRef.current.firstText = turnTextAtRef.current;
     }
     if (message.type === "assistant_text" && message.text) {
+      if (conversation.mode === "ielts" && typeof message.promptId === "string") { activeExamPromptIdRef.current = message.promptId; setExamPromptPending(true); setStatus("Examiner preparing the prompt..."); }
       if (turnTextAtRef.current === null) {
         turnTextAtRef.current = performance.now();
         if (currentTurnRef.current) currentTurnRef.current.firstText = turnTextAtRef.current;
       }
       lastAssistantTextRef.current = message.text;
-      setLines((items) => [...items, { role: "assistant", text: message.text! }]);
+      setLines((items) => items.at(-1)?.role === "assistant" && items.at(-1)?.text === message.text
+        ? items
+        : [...items, { role: "assistant", text: message.text! }]);
     }
-    if (message.type === "exam_state" && message.state) { setExamState(message.state); setExamDeadline(message.deadlineAt ?? null); setExamRemaining(message.remainingSeconds ?? null); setStatus(message.state === "PREPARATION" ? "Preparation time" : message.state === "LONG_TURN" ? "Your long turn" : "Examiner listening"); }
+    if (message.type === "exam_state" && message.state) { examStateRef.current = message.state; setExamState(message.state); setExamDeadline(message.deadlineAt ?? null); setExamRemaining(message.remainingSeconds ?? null); setExamPosition(typeof message.questionPosition === "number" && typeof message.questionCount === "number" ? { position: message.questionPosition, count: message.questionCount } : null); setExamCueCard(message.cueCard ?? null); setStatus(message.state === "PREPARATION" ? "Preparation time" : message.state === "LONG_TURN" ? "Your long turn" : message.state === "FINISHED" ? "Session completed" : "Examiner listening"); }
     if (message.type === "processing") setStatus("Thinking...");
-    if (message.type === "voice_mode") browserSpeechRef.current = message.mode === "browser";
+    if (message.type === "voice_mode") { browserSpeechRef.current = message.mode === "browser"; if (conversation.mode === "ielts" && message.mode === "browser" && typeof message.promptId === "string") speakImmediately(lastAssistantTextRef.current, message.promptId); }
+    if (message.type === "exam_prompt_fallback" && typeof message.promptId === "string") { setStatus("Examiner audio is unavailable. Read the prompt, then respond."); acknowledgeExamPrompt(message.promptId); }
     if (message.type === "audio_start") {
       playbackPendingRef.current = true;
       responseChunksRef.current = [];
-      responseMimeRef.current = message.mimeType ?? "audio/wav";
+      responseMimeRef.current = message.mimeType ?? "audio/wav"; if (conversation.mode === "ielts" && typeof message.promptId === "string") { activeExamPromptIdRef.current = message.promptId; setExamPromptPending(true); setStatus("Examiner preparing the prompt..."); }
       liveAudioEndedRef.current = false;
       if (message.buffered && responseMimeRef.current.startsWith("audio/pcm")) {
         if (message.sampleRateHz !== 24000 || message.channels !== 1 || message.pcmFormat !== "s16le" || typeof message.streamId !== "number") {
@@ -502,7 +585,7 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
         const audio = new Blob(responseChunksRef.current, { type: responseMimeRef.current });
         console.info("[conversation] Audio stream complete", { bytes: audio.size, contentType: responseMimeRef.current });
         if (audio.size) { audioQueueRef.current.push(audio); void playNextAudio(generation); }
-        else { playbackPendingRef.current = false; setStatus("Press Speak when you are ready."); }
+        else { playbackPendingRef.current = false; if (typeof message.promptId === "string") acknowledgeExamPrompt(message.promptId); setStatus("Press Speak when you are ready."); }
       }
     }
     if (message.type === "response_interrupted") {
@@ -521,9 +604,9 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
       captureSourceRef.current = null;
       setStatus("Backup voice ready. Press Speak to continue.");
     }
-    if (message.type === "ready") setStatus(playbackPendingRef.current || audioPlayingRef.current || streamingPcmRef.current || pcmSourcesRef.current.size > 0 || browserSpeechRef.current ? "Playing response..." : "Press Speak when you are ready.");
+    if (message.type === "ready" && !(conversation.mode === "ielts" && microphoneDeniedRef.current)) setStatus(playbackPendingRef.current || audioPlayingRef.current || streamingPcmRef.current || pcmSourcesRef.current.size > 0 || browserSpeechRef.current ? "Playing response..." : examStateRef.current === "PREPARATION" ? "Preparation time" : examStateRef.current === "LONG_TURN" ? "Your long turn" : "Press Speak when you are ready.");
     if (message.type === "conversation_ending") setStatus("Wrapping up...");
-    if (message.type === "exam_finished") setStatus("Exam completed. Your evaluation is being prepared...");
+    if (message.type === "exam_finished") { setStatus("Session completed. Preparing your feedback..."); void end(); }
     if (message.type === "voice_error") setStatus(message.message ?? "Voice playback unavailable");
     if (message.type === "exam_wait") setStatus(message.message ?? "Please wait for the examiner");
     if (message.type === "error") setStatus(message.message ?? "Something went wrong");
@@ -571,26 +654,56 @@ function ConversationView({ conversation, onDone }: { conversation: Conversation
   }
 
   async function end() {
+    if (endingRef.current) return;
+    endingRef.current = true;
     await benchmarkSaveQueueRef.current;
     if (unsavedBenchmarkTurnsRef.current.length) {
+      endingRef.current = false;
       setStatus("The latest latency update is not saved yet. Keep the conversation open and retry.");
       return;
     }
     send({ type: "close" }); cleanup();
     void api<Conversation>(`/api/conversations/${conversation.id}/end`, { method: "POST", body: JSON.stringify({ duration_seconds: seconds }) }).then(onDone).catch(() => onDone(conversation));
   }
-  const orderedLatencies = [...latencies].sort((a, b) => a - b); const percentile = (p: number) => orderedLatencies.length ? orderedLatencies[Math.ceil(p * orderedLatencies.length) - 1] : 0; return <div className="page conversation-page"><div className="conversation-header"><div><p className="eyebrow">{conversation.mode === "ielts" ? `IELTS Speaking · ${examState}` : conversation.topic}</p><h1>{conversation.mode === "ielts" ? "The speaking test." : "Stay curious."}</h1></div><button className="quiet-button" onClick={end}>End session</button></div><div className="session-meta"><span className={connected ? "live-dot" : ""}>● {status}</span><span>{examRemaining !== null ? `${examRemaining}s` : `${Math.floor(seconds / 60).toString().padStart(2, "0")} : ${(seconds % 60).toString().padStart(2, "0")}`}</span></div>{latestLatency && <details className="latency-panel"><summary>Voice latency - {latencies.length} completed turns</summary><p>TTFT {latestLatency.ttft?.toFixed(0) ?? "-"} ms - first audio {latestLatency.firstAudio?.toFixed(0) ?? "-"} ms - playback start {latestLatency.playbackStart?.toFixed(0) ?? "-"} ms - complete {latestLatency.playbackComplete?.toFixed(0) ?? "-"} ms</p>{latestBackendLatency && <p>Backend first Gemini chunk {typeof latestBackendLatency.endOfSpeechToFirstAudioMs === "number" ? latestBackendLatency.endOfSpeechToFirstAudioMs.toFixed(0) : "-"} ms - first chunk sent {typeof latestBackendLatency.endOfSpeechToFirstAudioSentMs === "number" ? latestBackendLatency.endOfSpeechToFirstAudioSentMs.toFixed(0) : "-"} ms - generation complete {typeof latestBackendLatency.audioGenerationCompleteMs === "number" ? latestBackendLatency.audioGenerationCompleteMs.toFixed(0) : "-"} ms</p>}{latencies.length > 0 && <small>Complete playback avg { (latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(0) } ms - min {Math.min(...latencies).toFixed(0)} ms - max {Math.max(...latencies).toFixed(0)} ms - P50 {percentile(0.5).toFixed(0)} ms - P95 {percentile(0.95).toFixed(0)} ms</small>}</details>}<div className="transcript-panel">{lines.length === 0 ? <div className="empty-transcript"><span>◌</span><p>Take your time.<br />Your conversation will unfold here.</p></div> : lines.map((line, index) => <div className={`transcript-line ${line.role}`} key={`${line.role}-${index}`}><small>{line.role === "user" ? "YOU" : "EXAMINER"}</small><p>{line.text}</p></div>)}</div><div className="conversation-controls"><button className={recording ? "record-button active" : "record-button"} onClick={recording ? finishRecording : beginRecording}>{recording ? "Finish & respond" : "Speak"}</button><span>{connected ? "Press Speak to start, then Finish & respond when done" : "Connecting..."}</span></div></div>;
+  const orderedLatencies = [...latencies].sort((a, b) => a - b);
+  const percentile = (p: number) => orderedLatencies.length ? orderedLatencies[Math.ceil(p * orderedLatencies.length) - 1] : 0;
+  const examProgress = formatIELTSProgress(examState, examPosition);
+  const examTimer = formatIELTSTimer(examState, examRemaining);
+  const speakingDeadlineReached = examState === "LONG_TURN" && examRemaining === 0;
+  const ieltsStatus = microphoneDeniedRef.current ? status : speakingDeadlineReached && !recording ? "Speaking time ended. Moving on." : getIELTSStatus(examState, connected, examPromptPending, recording, sessionUnavailable, status);
+  const recordAction = speakingDeadlineReached && !recording ? "Speaking time ended" : getIELTSRecordAction(examState, connected, examPromptPending, recording, sessionUnavailable);
+  const recordingDisabled = sessionUnavailable || (conversation.mode === "general" && (seconds >= MAX_GENERAL_SESSION_SECONDS || endingRef.current)) || (conversation.mode === "ielts" && (!connected || speakingDeadlineReached && !recording || !canRecordIELTSAnswer(examState, examPromptPending)));
+  return <div className={conversation.mode === "ielts" ? "page conversation-page ielts-conversation-page" : "page conversation-page"}>
+    <div className="conversation-header">
+      <div><p className="eyebrow">{conversation.mode === "ielts" ? `IELTS Speaking | ${examProgress.partLabel}` : conversation.topic}</p><h1>{conversation.mode === "ielts" ? "The speaking test." : "Stay curious."}</h1></div>
+      {sessionUnavailable ? <button className="quiet-button" onClick={() => onDone(conversation)}>Back to history</button> : <button className="quiet-button" onClick={end}>End session</button>}
+    </div>
+    <div className="session-meta">
+      <span className={connected ? "live-dot" : ""} aria-live="polite" aria-atomic="true">{conversation.mode === "ielts" ? ieltsStatus : status}</span>
+      <span role={conversation.mode === "ielts" && examTimer ? "timer" : undefined} aria-live="off">{conversation.mode === "ielts" && examTimer ? examTimer : conversation.mode === "general" ? `${formatElapsedTime(seconds)} elapsed` : `${Math.floor(seconds / 60).toString().padStart(2, "0")} : ${(seconds % 60).toString().padStart(2, "0")}${conversation.mode === "ielts" ? " elapsed" : ""}`}</span>
+    </div>
+    {conversation.mode === "ielts" && <section className="exam-progress" aria-label="Exam progress"><strong>{examProgress.partLabel}</strong><span>{examProgress.phaseLabel}</span>{examProgress.questionLabel && <span>{examProgress.questionLabel}</span>}</section>}
+    {conversation.mode === "ielts" && examState === "FINISHED" && <section className="exam-completion" role="status"><h2>Speaking test complete</h2><p>Your answers are saved. Preparing your practice feedback.</p></section>}
+    {conversation.mode === "ielts" && examCueCard && ["PART_2", "PREPARATION", "LONG_TURN"].includes(examState) && <section className="start-panel exam-cue-card"><div><h2>Task card</h2><p>{examCueCard.prompt}</p></div><ul>{examCueCard.points.map((point) => <li key={point}>{point}</li>)}</ul></section>}
+    {latestLatency && <details className="latency-panel"><summary>Voice latency - {latencies.length} completed turns</summary><p>TTFT {latestLatency.ttft?.toFixed(0) ?? "-"} ms - first audio {latestLatency.firstAudio?.toFixed(0) ?? "-"} ms - playback start {latestLatency.playbackStart?.toFixed(0) ?? "-"} ms - complete {latestLatency.playbackComplete?.toFixed(0) ?? "-"} ms</p>{latestBackendLatency && <p>Backend first Gemini chunk {typeof latestBackendLatency.endOfSpeechToFirstAudioMs === "number" ? latestBackendLatency.endOfSpeechToFirstAudioMs.toFixed(0) : "-"} ms - first chunk sent {typeof latestBackendLatency.endOfSpeechToFirstAudioSentMs === "number" ? latestBackendLatency.endOfSpeechToFirstAudioSentMs.toFixed(0) : "-"} ms - generation complete {typeof latestBackendLatency.audioGenerationCompleteMs === "number" ? latestBackendLatency.audioGenerationCompleteMs.toFixed(0) : "-"} ms</p>}{latencies.length > 0 && <small>Complete playback avg {(latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(0)} ms - min {Math.min(...latencies).toFixed(0)} ms - max {Math.max(...latencies).toFixed(0)} ms - P50 {percentile(0.5).toFixed(0)} ms - P95 {percentile(0.95).toFixed(0)} ms</small>}</details>}
+    <div className="transcript-panel" aria-live={conversation.mode === "ielts" ? "polite" : undefined} aria-relevant={conversation.mode === "ielts" ? "additions" : undefined}>{lines.length === 0 ? <div className="empty-transcript"><span aria-hidden="true" /><p>{conversation.mode === "ielts" ? "Your examiner prompt will appear here." : <>Take your time.<br />Your conversation will unfold here.</>}</p></div> : lines.map((line, index) => <div className={`transcript-line ${line.role}`} key={`${line.role}-${index}`}><small>{line.role === "user" ? "YOU" : "EXAMINER"}</small><p>{line.text}</p></div>)}</div>
+    <div className="conversation-controls">
+      <button className={recording ? "record-button active" : "record-button"} aria-pressed={recording} disabled={recording ? sessionUnavailable : recordingDisabled} onClick={recording ? finishRecording : beginRecording}>{conversation.mode === "ielts" ? recordAction : recording ? "Finish & respond" : "Speak"}</button>
+      {conversation.mode === "ielts" && examState === "LONG_TURN" && <button className="quiet-button" disabled={!connected || recording || speakingDeadlineReached || examPromptPending || status === "Thinking..." || sessionUnavailable} onClick={() => send({ type: "exam_finish" })}>Finish speaking early</button>}
+      <span>{conversation.mode === "ielts" ? (recording ? "Recording your answer. Select Finish & respond when you are done." : ieltsStatus) : connected ? "Press Speak to start, then Finish & respond when done" : "Connecting..."}</span>
+    </div>
+  </div>;
 }
 
-function EvaluationView({ evaluationId, practiceAttemptId, onStartPractice }: { evaluationId: string; practiceAttemptId: string | null; onStartPractice: (attempt: PracticeAttempt) => void }) {
+function EvaluationView({ evaluationId, isPractice, practiceAttemptId, onStartPractice }: { evaluationId: string; isPractice: boolean; practiceAttemptId: string | null; onStartPractice: (attempt: PracticeAttempt) => void }) {
   const [evaluation, setEvaluation] = useState<Evaluation | null>(null);
   const [attempt, setAttempt] = useState<PracticeAttempt | null>(null);
   const [error, setError] = useState("");
   useEffect(() => { api<Evaluation>(`/api/conversations/${evaluationId}/evaluation`).then(setEvaluation).catch((reason) => setError(reason instanceof Error ? reason.message : "Evaluation is not available")); }, [evaluationId]);
   useEffect(() => { if (practiceAttemptId) api<PracticeAttempt>(`/api/practice/${practiceAttemptId}`).then(setAttempt).catch(() => undefined); }, [practiceAttemptId]);
-  async function startExercise(exercise: Exercise) { try { const created = await api<PracticeAttempt>(`/api/evaluations/${evaluationId}/practice`, { method: "POST", body: JSON.stringify(exercise) }); onStartPractice(created); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not start practice"); } }
+  async function startExercise(exercise: Exercise) { if (!evaluation) return; try { const created = await api<PracticeAttempt>(`/api/evaluations/${evaluation.id}/practice`, { method: "POST", body: JSON.stringify(exercise) }); onStartPractice(created); } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not start practice"); } }
   if (!evaluation) return <main className="page"><p className="eyebrow">Evaluation</p><h1>Preparing your report.</h1>{error && <p className="form-error">{error}</p>}</main>;
-  return <div className="page evaluation-page"><p className="eyebrow">AI estimate, not official IELTS scoring</p><h1>Your speaking report.</h1><p className="evaluation-notice">{evaluation.feedback.estimate_notice}</p><div className="score-grid">{["overall", "fluency", "vocabulary", "grammar", "pronunciation"].map((key) => <div className="score-card" key={key}><span>{key}</span><strong>{evaluation.scores[key]?.toFixed(1) ?? "-"}</strong></div>)}</div><div className="evaluation-columns"><section><h2>What is working</h2><ul>{evaluation.feedback.strengths.map((item) => <li key={item}>{item}</li>)}</ul><h2>Focus next</h2><ul>{evaluation.feedback.weaknesses.map((item) => <li key={item}>{item}</li>)}</ul><h2>Recommendations</h2><ul>{evaluation.recommendations.map((item) => <li key={item}>{item}</li>)}</ul></section><section><h2>Coach exercises</h2>{evaluation.coach_exercises.map((exercise) => <div className="exercise-card" key={`${exercise.skill}-${exercise.prompt}`}><span>{exercise.skill}</span><strong>{exercise.prompt}</strong><small>{exercise.target_duration_seconds}s target</small><button className="primary-button" onClick={() => startExercise(exercise)}>Start practice</button></div>)}</section></div>{attempt && <section className="comparison-panel"><h2>Practice comparison</h2><p>{attempt.comparison.improvements?.join(" ") || "Your first attempt is now recorded."}</p><p>Remaining focus: {attempt.comparison.remaining_weaknesses?.join(", ") || "Keep building consistency."}</p></section>}</div>;
+  return <div className="page evaluation-page"><p className="eyebrow">{isPractice ? "IELTS practice feedback · not an official overall band" : "AI estimate, not official IELTS scoring"}</p><h1>{isPractice ? "Your practice feedback." : "Your speaking report."}</h1>{isPractice && <p>This feedback covers the selected practice parts only and does not represent a reliable overall IELTS band.</p>}<p className="evaluation-notice">{evaluation.feedback.estimate_notice}</p><div className="score-grid">{(isPractice ? ["fluency", "vocabulary", "grammar", "pronunciation"] : ["overall", "fluency", "vocabulary", "grammar", "pronunciation"]).map((key) => <div className="score-card" key={key}><span>{key}</span><strong>{evaluation.scores[key]?.toFixed(1) ?? "-"}</strong></div>)}</div><div className="evaluation-columns"><section><h2>What is working</h2><ul>{evaluation.feedback.strengths.map((item) => <li key={item}>{item}</li>)}</ul><h2>Focus next</h2><ul>{evaluation.feedback.weaknesses.map((item) => <li key={item}>{item}</li>)}</ul><h2>Recommendations</h2><ul>{evaluation.recommendations.map((item) => <li key={item}>{item}</li>)}</ul></section><section><h2>Coach exercises</h2>{evaluation.coach_exercises.map((exercise) => <div className="exercise-card" key={`${exercise.skill}-${exercise.prompt}`}><span>{exercise.skill}</span><strong>{exercise.prompt}</strong><small>{exercise.target_duration_seconds}s target</small><button className="primary-button" onClick={() => startExercise(exercise)}>Start practice</button></div>)}</section></div>{attempt && <section className="comparison-panel"><h2>Practice comparison</h2><p>{attempt.comparison.improvements?.join(" ") || "Your first attempt is now recorded."}</p><p>Remaining focus: {attempt.comparison.remaining_weaknesses?.join(", ") || "Keep building consistency."}</p></section>}</div>;
 }
 
 function ProgressView() {
@@ -600,18 +713,72 @@ function ProgressView() {
   return <div className="page"><p className="eyebrow">Your long-term practice</p><h1>Progress.</h1><section className="recommendation-panel"><span>RECOMMENDED NEXT</span><strong>{progress.recommended_next.prompt}</strong><p>{progress.recommended_next.skill} · {progress.recommended_next.target_duration_seconds}s</p></section><div className="score-grid">{Object.entries(progress.trends).map(([skill, trend]) => <div className="score-card" key={skill}><span>{skill}</span><strong>{trend.latest?.toFixed(1) ?? "-"}</strong><small>{trend.change > 0 ? `+${trend.change.toFixed(1)}` : trend.change.toFixed(1)} trend</small></div>)}</div><div className="evaluation-columns"><section><h2>Recurring weaknesses</h2><ul>{progress.recurring_weaknesses.length ? progress.recurring_weaknesses.map((skill) => <li key={skill}>{skill}</li>) : <li>No recurring weakness yet.</li>}</ul></section><section><h2>Score history</h2><ul>{progress.score_history.slice(-6).map((entry) => <li key={`${entry.created_at}-${entry.kind}`}>{entry.kind} · {new Date(entry.created_at).toLocaleDateString()} · overall {entry.scores.overall?.toFixed(1) ?? "-"}</li>)}</ul><p className="cost-note">Tracked AI usage: ${progress.cost.total_usd.toFixed(4)} across {progress.cost.records} records.</p></section></div></div>;
 }
 
-function HistoryView({ onSelect }: { onSelect: (conversation: Conversation) => void }) {
+function IELTSReportView({ conversationId, onBack }: { conversationId: string; onBack: () => void }) {
+  const [report, setReport] = useState<IELTSReport | null>(null);
+  const [error, setError] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+  const [retry, setRetry] = useState(0);
+  useEffect(() => { setReport(null); setError(""); api<IELTSReport>(`/api/ielts/${conversationId}/report`).then(setReport).catch((reason) => setError(reason instanceof Error ? reason.message : "This report is unavailable")); }, [conversationId, retry]);
+  if (!report) return <main className="page"><button className="quiet-button" onClick={onBack}>Back to history</button><h1>{error ? "Report unavailable." : "Preparing your report."}</h1>{error && <p className="form-error">{error}</p>}</main>;
+  const practice = report.mode === "practice";
+  const criteria = [
+    ["fluency_coherence", "fluency", "Fluency and Coherence"],
+    ["lexical_resource", "vocabulary", "Lexical Resource"],
+    ["grammatical_range_accuracy", "grammar", "Grammatical Range and Accuracy"],
+    ["pronunciation", "pronunciation", "Pronunciation"],
+  ] as const;
+  const missing = criteria.filter(([, scoreKey]) => report.evaluation?.scores[scoreKey] == null).map(([, , label]) => label);
+  const overallText = formatIELTSBand(report.evaluation?.scores.overall);
+  function downloadPdf() {
+    setDownloadError("");
+    try {
+      requestIELTSReportPdfDownload(() => window.print(), document);
+    } catch {
+      setDownloadError("Could not open the PDF download dialog. Please try again or check your browser settings.");
+    }
+  }
+  return <div className="page evaluation-page ielts-report-page">
+    <div className="report-actions pdf-hide"><button className="quiet-button" onClick={onBack}>Back to history</button><button className="primary-button" onClick={downloadPdf}>Download PDF</button></div>
+    {downloadError && <p className="form-error pdf-hide" role="alert">{downloadError}</p>}
+    <p className="eyebrow">IELTS Speaking · {practice ? "Practice" : "Full Mock"} · {report.status}</p>
+    <h1>{report.status === "completed" ? "Your exam report." : "Your attempt."}</h1>
+    <p>{new Date(report.started_at).toLocaleDateString()} · {practice ? formatIELTSParts(report.parts) : "Parts 1, 2 and 3"} · {Math.ceil(report.duration_seconds / 60)} min</p>
+    {report.status === "incomplete" && <section className="notice"><strong>Incomplete attempt</strong><p>This session ended before the exam was completed. It is not a completed mock and has no overall IELTS band.</p></section>}
+    {report.status === "completed" && report.evaluation && <>
+      {practice ? <section className="score-card"><span>Practice feedback · {formatIELTSParts(report.parts)}</span><p>This session evaluates the selected practice part{report.parts.length > 1 ? "s" : ""}; it does not provide an overall IELTS Speaking band.</p></section> : <section className="score-card"><span>AI-estimated practice score · not an official IELTS result</span><strong>{overallText}</strong>{overallText === "Unavailable" && <p>An overall estimate requires evidence for all four speaking criteria. Unavailable: {missing.join(", ") || "the saved evaluation does not include a complete valid overall score"}.</p>}</section>}
+      {report.evaluation.feedback.estimate_notice && <p className="evaluation-notice">{report.evaluation.feedback.estimate_notice}</p>}
+      <h2>Assessment criteria</h2>
+      <div className="evaluation-columns">{criteria.map(([criterionKey, scoreKey, label]) => {
+        const item = report.evaluation?.feedback.criteria?.[criterionKey];
+        const score = report.evaluation?.scores[scoreKey];
+        return <section className="score-card" key={criterionKey}><h3>{label}</h3><strong>{formatIELTSBand(score)}</strong>
+          {item ? <><p>{item.explanation}</p>{item.strengths.length > 0 && <><h4>Strengths</h4><ul>{item.strengths.map((text, index) => <li key={index}>{text}</li>)}</ul></>}{item.improvements.length > 0 && <><h4>Areas to improve</h4><ul>{item.improvements.map((text, index) => <li key={index}>{text}</li>)}</ul></>}{item.examples.length > 0 && <><h4>From your answer</h4><ul>{item.examples.map((text, index) => <li key={index}>“{text}”</li>)}</ul></>}</> : <p>No criterion-level feedback was saved for this session.</p>}
+        </section>;
+      })}</div>
+      {report.evaluation.recommendations.length > 0 && <section><h2>Suggested next steps</h2><ul>{report.evaluation.recommendations.map((text, index) => <li key={index}>{text}</li>)}</ul></section>}
+    </>}
+    {report.answers.length > 0 && <details className="transcript-panel"><summary>Review your answers</summary>{report.answers.map((entry, index) => <section className="transcript-line user" key={`${entry.part}-${index}`}><small>PART {entry.part} · EXAMINER QUESTION</small><p>{entry.question}</p><small>YOUR ANSWER</small><p>{entry.answer}</p></section>)}</details>}
+    {report.status === "completed" && !report.evaluation && <section className="notice"><p>Evaluation is temporarily unavailable. Your completed exam and saved answers are safe.</p><button className="quiet-button" onClick={() => setRetry((current) => current + 1)}>Retry evaluation</button></section>}
+  </div>;
+}
+
+function HistoryView({ onSelect, onSelectConversation }: { onSelect: (item: IELTSHistoryItem) => void; onSelectConversation: (conversation: Conversation) => void }) {
+  const [exams, setExams] = useState<IELTSHistoryItem[]>([]);
   const [items, setItems] = useState<Conversation[]>([]);
   const [benchmarks, setBenchmarks] = useState<Record<string, BenchmarkDocument | null>>({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   useEffect(() => {
-    api<Conversation[]>("/api/conversations").then(async (conversations) => {
-      setItems(conversations);
-      const saved = await Promise.all(conversations.map(async (conversation) => {
+    Promise.all([api<IELTSHistoryItem[]>("/api/ielts/history"), api<Conversation[]>("/api/conversations")]).then(async ([history, conversations]) => {
+      setExams(history);
+      const general = conversations.filter((conversation) => conversation.mode !== "ielts");
+      setItems(general);
+      const saved = await Promise.all(general.map(async (conversation) => {
         try { return [conversation.id, await api<BenchmarkDocument | null>(`/api/conversations/${conversation.id}/benchmark`)] as const; }
         catch { return [conversation.id, null] as const; }
       }));
       setBenchmarks(Object.fromEntries(saved));
-    }).catch(() => setItems([]));
+    }).catch((reason) => setError(reason instanceof Error ? reason.message : "Could not load your history")).finally(() => setLoading(false));
   }, []);
   async function downloadBenchmark(conversationId: string) {
     const response = await fetch(`${apiBase}/api/conversations/${conversationId}/benchmark/download`, { credentials: "include" });
@@ -625,9 +792,15 @@ function HistoryView({ onSelect }: { onSelect: (conversation: Conversation) => v
     await api<void>(`/api/conversations/${item.id}`, { method: "DELETE" });
     setItems((current) => current.filter((candidate) => candidate.id !== item.id));
   }
-  return <div className="page"><div className="page-heading"><div><p className="eyebrow">Your archive</p><h1>Conversations.</h1></div><span>{items.length} sessions</span></div>{items.length === 0 ? <div className="empty-state-large"><strong>No conversations yet.</strong><p>Your first thoughtful exchange will live here.</p></div> : <div className="history-list">{items.map((item) => <div className="history-item" key={item.id}><button onClick={() => onSelect(item)}><span className="history-date">{new Date(item.started_at).toLocaleDateString()}</span><strong>{item.topic}</strong><span>{item.mode === "ielts" ? "IELTS" : item.mode === "practice" ? "Practice" : item.duration_seconds ? `${Math.ceil(item.duration_seconds / 60)} min` : "In progress"}</span><span>→</span></button><button className="history-delete" aria-label={`Delete ${item.topic}`} onClick={() => void remove(item)}>Delete</button>{benchmarks[item.id] && <button className="quiet-button" onClick={() => void downloadBenchmark(item.id)}>Download Benchmark</button>}</div>)}</div>}</div>;
+  const viewState = getIELTSHistoryViewState(loading, error, exams.length);
+  if (viewState === "loading") return <main className="page"><h1>Loading your history.</h1></main>;
+  if (viewState === "error") return <main className="page"><h1>History unavailable.</h1><p className="form-error">{error}</p></main>;
+  return <div className="page ielts-history-page"><div className="page-heading"><div><p className="eyebrow">Your archive</p><h1>IELTS exam history.</h1></div><span>{exams.length} exams</span></div>
+    {exams.length === 0 ? <div className="empty-state-large"><strong>No IELTS exams yet.</strong><p>Your completed tests and practice sessions will appear here.</p></div> : <div className="history-list ielts-history-list">{exams.map((item) => <div className="history-item" key={item.conversation_id}><button aria-label={`Open ${item.mode === "full_mock" ? "Full Mock" : `Practice ${formatIELTSParts(item.parts)}`} from ${new Date(item.started_at).toLocaleDateString()}, ${item.status}`} onClick={() => onSelect(item)}><span className="history-date">{new Date(item.started_at).toLocaleDateString()}</span><strong>{item.mode === "full_mock" ? "Full Mock" : `Practice · ${formatIELTSParts(item.parts)}`}</strong><span>{item.status === "completed" ? "Completed" : item.status === "incomplete" ? "Incomplete" : "Active"}</span><span>{item.mode === "practice" ? (item.evaluation_status === "available" ? "Practice feedback available" : item.status === "incomplete" ? "No completed feedback" : "") : item.overall_band == null ? (item.evaluation_status === "available" ? "Overall band unavailable" : item.evaluation_status === "pending" ? "Evaluation pending" : "") : `Estimated band ${formatIELTSBand(item.overall_band)}`}</span><span aria-hidden="true">→</span></button></div>)}</div>}
+    <div className="section-heading"><h2>Other conversations</h2><span>{items.length} sessions</span></div>
+    {items.length === 0 ? <p>No other conversations yet.</p> : <div className="history-list">{items.map((item) => <div className="history-item" key={item.id}><button onClick={() => onSelectConversation(item)}><span className="history-date">{new Date(item.started_at).toLocaleDateString()}</span><strong>{item.topic}</strong><span>{item.mode === "practice" ? "Practice" : item.duration_seconds ? `${Math.ceil(item.duration_seconds / 60)} min` : "In progress"}</span><span>→</span></button><button className="history-delete" aria-label={`Delete ${item.topic}`} onClick={() => void remove(item)}>Delete</button>{benchmarks[item.id] && <button className="quiet-button" onClick={() => void downloadBenchmark(item.id)}>Download Benchmark</button>}</div>)}</div>}
+  </div>;
 }
-
 function ProfileView({ user, onSaved }: { user: User; onSaved: (user: User) => void }) { const [name, setName] = useState(user.display_name); const [saved, setSaved] = useState(false); async function save() { const updated = await api<User>("/api/auth/me", { method: "PATCH", body: JSON.stringify({ ...user.preferences, display_name: name }) }); onSaved(updated); setSaved(true); } return <div className="page narrow-page"><p className="eyebrow">Your account</p><h1>Profile.</h1><div className="form-section"><label>Display name<input value={name} onChange={(event) => { setName(event.target.value); setSaved(false); }} /></label><label>Email<input value={user.email} disabled /></label><button className="primary-button" onClick={save}>{saved ? "Saved" : "Save profile"}</button></div></div>; }
 
 function SettingsView({ user, onSaved }: { user: User; onSaved: (user: User) => void }) { const [preferences, setPreferences] = useState(user.preferences); async function save() { const updated = await api<User>("/api/auth/me", { method: "PATCH", body: JSON.stringify(preferences) }); onSaved(updated); } return <div className="page narrow-page"><p className="eyebrow">Make it yours</p><h1>Settings.</h1><div className="form-section"><label>Voice<select value={preferences.voice} onChange={(event) => setPreferences({ ...preferences, voice: event.target.value })}><option>Kore</option><option>Puck</option><option>Aoede</option><option>Charon</option></select></label><label>Conversation style<select value={preferences.speaking_style} onChange={(event) => setPreferences({ ...preferences, speaking_style: event.target.value })}><option value="natural">Natural and easy</option><option value="friendly">Friendly and energetic</option><option value="calm">Calm and thoughtful</option></select></label><label className="checkbox"><input type="checkbox" checked={preferences.auto_start} onChange={(event) => setPreferences({ ...preferences, auto_start: event.target.checked })} /> Start listening automatically</label><button className="primary-button" onClick={save}>Save settings</button></div></div>; }
