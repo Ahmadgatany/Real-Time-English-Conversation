@@ -1,3 +1,5 @@
-# Contract Tests
+# Contract test status
 
-Future checks that frontend and backend agree on shared payloads and event contracts.
+No contract-test suite is implemented in this directory. Backend request/response schemas and frontend WebSocket parsing are currently tested within their respective application suites. The protocol-specific frontend tests are under `frontend/app/`; backend realtime tests are under `backend/tests/`.
+
+Keep this directory as the future location for cross-application contract checks if a shared schema or generated client is introduced.

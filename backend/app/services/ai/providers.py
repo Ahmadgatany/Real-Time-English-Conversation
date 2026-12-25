@@ -53,7 +53,7 @@ class GeminiProvider:
                 async with httpx.AsyncClient(timeout=self.settings.gemini_timeout_seconds) as client:
                     response = await client.post(
                         self._url(model),
-                        params={"key": self.settings.gemini_api_key},
+                        headers={"x-goog-api-key": self.settings.gemini_api_key},
                         json=payload,
                     )
                 metrics.increment("gemini.generate.requests")
@@ -146,7 +146,8 @@ class GeminiProvider:
                 async with client.stream(
                     "POST",
                     url,
-                    params={"key": self.settings.gemini_api_key, "alt": "sse"},
+                    params={"alt": "sse"},
+                    headers={"x-goog-api-key": self.settings.gemini_api_key},
                     json=payload,
                 ) as response:
                     if response.status_code in {429, 500, 502, 503, 504} and attempt < self.settings.gemini_max_retries:

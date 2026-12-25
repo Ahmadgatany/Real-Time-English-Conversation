@@ -16,9 +16,18 @@ export async function installBrowserFixtures(page: Page, microphoneDenied = fals
       construct(target, args) {
         const socket = Reflect.construct(target, args) as WebSocket;
         sockets.push(socket);
-        const global = window as Window & { __e2eSockets?: WebSocket[]; __e2eMessages?: unknown[] };
+        const global = window as Window & { __e2eSockets?: WebSocket[]; __e2eMessages?: unknown[]; __e2eClientMessages?: Array<{ type: string }> };
         global.__e2eSockets = sockets;
         global.__e2eMessages ??= [];
+        global.__e2eClientMessages ??= [];
+        const nativeSend = socket.send.bind(socket);
+        const instrumentedSocket = socket as unknown as { send: (data: string | ArrayBuffer) => void };
+        instrumentedSocket.send = (data) => {
+          if (typeof data === "string") {
+            try { global.__e2eClientMessages?.push(JSON.parse(data)); } catch { /* test instrumentation only */ }
+          } else global.__e2eClientMessages?.push({ type: "binary_audio" });
+          nativeSend(data);
+        };
         socket.addEventListener("message", (event) => {
           if (typeof event.data === "string") {
             try { global.__e2eMessages?.push(JSON.parse(event.data)); } catch { /* test instrumentation only */ }
@@ -43,15 +52,22 @@ export async function installBrowserFixtures(page: Page, microphoneDenied = fals
     class FakeMediaRecorder {
       static isTypeSupported() { return true; }
       state: "inactive" | "recording" = "inactive";
+      remainingText = "";
       mimeType: string;
       ondataavailable: ((event: BlobEvent) => void) | null = null;
       onstop: (() => void) | null = null;
       onerror: ((event: Event) => void) | null = null;
       constructor(_stream: MediaStream, options?: MediaRecorderOptions) { this.mimeType = options?.mimeType ?? "audio/webm"; }
-      start() { this.state = "recording"; }
+      start() {
+        this.state = "recording";
+        const answer = (window as Window & { __e2eAnswerText?: string }).__e2eAnswerText ?? "I enjoy learning English because it helps me connect with people, understand new cultures, and build confidence at work.";
+        const splitAt = Math.ceil(answer.length / 2);
+        this.remainingText = answer.slice(splitAt);
+        queueMicrotask(() => this.ondataavailable?.({ data: new Blob([answer.slice(0, splitAt)], { type: this.mimeType }) } as BlobEvent));
+      }
       stop() {
         this.state = "inactive";
-        const answer = (window as Window & { __e2eAnswerText?: string }).__e2eAnswerText ?? "I enjoy learning English because it helps me connect with people, understand new cultures, and build confidence at work.";
+        const answer = this.remainingText || ((window as Window & { __e2eAnswerText?: string }).__e2eAnswerText ?? "I enjoy learning English because it helps me connect with people, understand new cultures, and build confidence at work.");
         queueMicrotask(() => {
           this.ondataavailable?.({ data: new Blob([answer], { type: this.mimeType }) } as BlobEvent);
           this.onstop?.();
@@ -93,6 +109,14 @@ export async function answer(page: Page, text = "I enjoy learning English becaus
   await expect(speak).toBeEnabled({ timeout: 20_000 });
   await speak.click();
   await expect(page.getByRole("button", { name: "Finish & respond" })).toBeVisible();
+  if (examId) {
+    await expect.poll(() => page.evaluate(() => {
+      const events = (window as Window & { __e2eClientMessages?: Array<{ type: string }> }).__e2eClientMessages ?? [];
+      const recordingStart = events.reduce((found, event, index) => event.type === "audio_start" ? index : found, -1);
+      const recordingEvents = events.slice(recordingStart + 1);
+      return recordingStart >= 0 && recordingEvents.some((event) => event.type === "binary_audio") && !recordingEvents.some((event) => event.type === "audio_end");
+    })).toBeTruthy();
+  }
   await page.getByRole("button", { name: "Finish & respond" }).click();
   await expect(page.locator(".transcript-line.user")).toHaveCount(currentUserTurns + 1, { timeout: 20_000 });
   if (examId && expectedAnswerCount !== null) {

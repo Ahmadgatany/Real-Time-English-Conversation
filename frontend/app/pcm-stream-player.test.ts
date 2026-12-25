@@ -37,7 +37,18 @@ describe("PcmStreamPlayer", () => {
     const { context, sources } = fakeContext();
     const started = vi.fn();
     const complete = vi.fn();
-    const player = new PcmStreamPlayer(context, { onPlaybackStart: started, onPlaybackComplete: complete });
+    const acknowledge = vi.fn();
+    let activePromptId: string | null = "prompt-1";
+    const player = new PcmStreamPlayer(context, {
+      onPlaybackStart: started,
+      onPlaybackComplete: () => {
+        complete();
+        if (activePromptId === "prompt-1") {
+          activePromptId = null;
+          acknowledge("prompt-1");
+        }
+      },
+    });
     player.start();
     const first = player.append(0, new Blob([new Uint8Array([0, 64, 0, 128])]));
     const second = player.append(1, new Blob([new Uint8Array([255, 127])]));
@@ -49,10 +60,34 @@ describe("PcmStreamPlayer", () => {
     expect(sources[1].startedAt).toBeGreaterThan(sources[0].startedAt!);
     expect(started).toHaveBeenCalledTimes(1);
     expect(complete).not.toHaveBeenCalled();
+    expect(acknowledge).not.toHaveBeenCalled();
     sources[0].end();
     expect(complete).not.toHaveBeenCalled();
+    expect(acknowledge).not.toHaveBeenCalled();
     sources[1].end();
     expect(complete).toHaveBeenCalledTimes(1);
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+    expect(acknowledge).toHaveBeenCalledWith("prompt-1");
+    sources[1].end();
+    expect(acknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not acknowledge a stale prompt when its scheduled audio finishes", async () => {
+    const { context, sources } = fakeContext();
+    const acknowledge = vi.fn();
+    let activePromptId: string | null = "new-prompt";
+    const player = new PcmStreamPlayer(context, {
+      onPlaybackStart: vi.fn(),
+      onPlaybackComplete: () => {
+        if (activePromptId === "old-prompt") acknowledge("old-prompt");
+      },
+    });
+    player.start();
+    await player.append(0, new Blob([new Uint8Array([1, 0])]));
+    player.finish();
+    sources[0].end();
+    expect(activePromptId).toBe("new-prompt");
+    expect(acknowledge).not.toHaveBeenCalled();
   });
 
   it("rejects missing or duplicate sequence numbers", async () => {

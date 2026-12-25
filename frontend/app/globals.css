@@ -180,10 +180,12 @@ h1 {
 .sidebar { background: #17211e; color: #d9e0d8; display: flex; flex-direction: column; padding: 32px 20px; width: 230px; }
 .brand { color: #f7f6f1; font-family: Georgia, serif; font-size: 30px; letter-spacing: -2px; }
 .brand span { color: #e36d43; }
-.sidebar nav { display: grid; gap: 6px; margin-top: 72px; }
-.nav-item { align-items: center; background: transparent; border-radius: 8px; color: #9ba8a0; display: flex; font-family: Arial, sans-serif; font-size: 13px; gap: 12px; padding: 12px; text-align: left; }
-.nav-item:hover, .nav-item.active { background: #26332e; color: white; }
-.nav-mark { font-size: 19px; width: 18px; }
+.sidebar nav { display: grid; gap: 7px; margin-top: 58px; }
+.nav-item { align-items: center; background: transparent; border-radius: 8px; color: #9ba8a0; display: flex; font-family: Arial, sans-serif; font-size: 13px; gap: 12px; min-height: 46px; padding: 12px 14px; text-align: left; transition: background .18s ease, color .18s ease; }
+.nav-item:hover, .nav-item.active { background: #26332e; color: #fff; }
+.nav-item.active { box-shadow: inset 3px 0 #e36d43; }
+.nav-mark { display: grid; flex: 0 0 18px; height: 20px; place-items: center; width: 18px; }
+.nav-mark svg { height: 18px; width: 18px; }
 .sign-out { background: transparent; color: #7c8a82; font-family: Arial, sans-serif; font-size: 12px; margin-top: auto; padding: 12px; text-align: left; }
 .app-content { flex: 1; min-width: 0; }
 .topbar { align-items: center; color: #718079; display: flex; font: 11px Arial, sans-serif; justify-content: space-between; letter-spacing: 1.4px; padding: 28px 6vw; text-transform: uppercase; }
@@ -265,7 +267,7 @@ h1 {
 .score-card { background: #fbfaf5; border: 1px solid #d9ddd4; padding: 18px; }
 .score-card span, .exercise-card span { color: #e36d43; font: 700 10px Arial, sans-serif; letter-spacing: 1px; text-transform: uppercase; }
 .score-card strong { display: block; font-size: 34px; font-weight: 400; margin-top: 12px; }
-.evaluation-columns { display: grid; gap: 70px; grid-template-columns: 1fr 1fr; }
+.evaluation-columns { display: grid; gap: 24px; grid-template-columns: 1fr 1fr; }
 .evaluation-columns h2, .comparison-panel h2 { font-size: 24px; font-weight: 400; margin: 0 0 16px; }
 .evaluation-columns section > h2:not(:first-child) { margin-top: 38px; }
 .evaluation-columns ul { color: #718079; font: 14px/1.6 Arial, sans-serif; padding-left: 20px; }

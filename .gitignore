@@ -11,6 +11,10 @@
 *.cer
 secrets.*
 credentials.*
+*.secret
+secrets/
+credentials/
+.aws/
 
 # Local databases and database sidecars
 *.db
@@ -47,9 +51,14 @@ node_modules/
 .next/
 frontend/test-results/
 frontend/playwright-report/
+test-results/
+playwright-report/
+playwright/.cache/
 out/
 dist/
 build/
+.turbo/
+.vercel/
 *.tsbuildinfo
 npm-debug.log*
 yarn-debug.log*
@@ -64,6 +73,10 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.tox/
+.nox/
+.cache/
+.nyc_output/
 .coverage
 .coverage.*
 *.egg-info/

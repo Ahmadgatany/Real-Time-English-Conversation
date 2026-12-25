@@ -7,15 +7,26 @@ test("Full Mock runs through all parts, resumes, and opens its saved report", as
   await startSetup(page, "Full Mock Test");
   await page.getByRole("button", { name: "Start Full Mock" }).click();
   await expect(page.getByRole("region", { name: "Exam progress" })).toContainText("Introduction");
+  await expect(page.locator(".latency-panel")).toBeVisible();
   await expect(page.getByRole("button", { name: "Wait for the examiner" })).toBeDisabled();
   await expect.poll(() => page.evaluate(() => {
     const events = (window as Window & { __e2eMessages?: Array<{ type?: string }> }).__e2eMessages ?? [];
     return events.some((event) => event.type === "exam_prompt_fallback");
   })).toBeTruthy();
+  await page.getByRole("button", { name: "Use device voice" }).click();
 
   // Candidate name and hometown are separate examiner turns.
   await answer(page, "Alex Morgan");
   await expect(page.getByText(/What is the name of the place you come from\?/)).toBeVisible();
+  await expect.poll(() => page.evaluate(() => {
+    const received = (window as Window & { __e2eMessages?: Array<{ type?: string; promptId?: string }> }).__e2eMessages ?? [];
+    const sent = (window as Window & { __e2eClientMessages?: Array<{ type?: string; promptId?: string }> }).__e2eClientMessages ?? [];
+    return received.some((event) => event.type === "audio_start" && sent.some((clientEvent) => clientEvent.type === "exam_prompt_played" && clientEvent.promptId === event.promptId));
+  }), { timeout: 15_000 }).toBeTruthy();
+  await page.locator(".latency-panel summary").click();
+  await expect(page.locator(".latency-panel")).toContainText(/TTFT \d+ ms - first audio \d+ ms - playback start \d+ ms - complete \d+ ms/);
+  await expect(page.locator(".latency-panel")).toContainText(/Backend first Gemini chunk (?:\d+|-) ms - first chunk sent (?:\d+|-) ms - generation complete (?:\d+|-) ms/);
+  await expect(page.locator(".latency-panel")).toContainText(/Complete playback avg \d+ ms - min \d+ ms - max \d+ ms - P50 \d+ ms - P95 \d+ ms/);
   await answer(page, "I come from Cairo.");
   await expect(page.getByRole("region", { name: "Exam progress" })).toContainText("Part 1");
   await expect(page.getByRole("region", { name: "Exam progress" })).toContainText("1 of 1");
@@ -62,12 +73,11 @@ test("Full Mock runs through all parts, resumes, and opens its saved report", as
   )).toBeTruthy();
   await expect(page.locator(".exam-cue-card")).toContainText(cueCard.split("\n")[1]);
   await expect(page.getByRole("timer")).toContainText("Preparation");
-  const resumedTimer = await page.getByRole("timer").innerText();
-  const resumedSeconds = resumedTimer.match(/(\d{2}):(\d{2}) remaining/);
-  expect(resumedSeconds).toBeTruthy();
-  expect(Number(resumedSeconds![1]) * 60 + Number(resumedSeconds![2])).toBeLessThan(
-    Number(initialSeconds![1]) * 60 + Number(initialSeconds![2]),
-  );
+  await expect.poll(async () => {
+    const resumedTimer = await page.getByRole("timer").innerText();
+    const resumedSeconds = resumedTimer.match(/(\d{2}):(\d{2}) remaining/);
+    return resumedSeconds ? Number(resumedSeconds[1]) * 60 + Number(resumedSeconds[2]) : Number.MAX_SAFE_INTEGER;
+  }).toBeLessThan(Number(initialSeconds![1]) * 60 + Number(initialSeconds![2]));
   await page.goto("about:blank");
   const expired = await page.request.post(`http://127.0.0.1:8100/__e2e/expire-deadline/${conversationId}`, {
     headers: { "X-E2E-Control": "local-e2e-control-token-only" },
@@ -315,6 +325,41 @@ test("Full Mock speaking deadline advances to Part 3 once", async ({ page }) => 
   expect(finalState.completed).toBe(true);
   expect(finalState.answer_count).toBe(5);
   expect(finalState.evaluation_count).toBe(1);
+});
+
+test("IELTS keeps recording through upload disconnect and recovers without duplicate answers", async ({ page }) => {
+  await installBrowserFixtures(page);
+  await signUp(page);
+  await startSetup(page, "Practice Mode");
+  await page.getByRole("button", { name: "Start Practice" }).click();
+
+  const answerText = "I like reading because it helps me learn new ideas.";
+  await page.evaluate((value) => (window as Window & { __e2eSetAnswer?: (text: string) => void }).__e2eSetAnswer?.(value), answerText);
+  const speak = page.getByRole("button", { name: "Speak", exact: true });
+  await expect(speak).toBeEnabled({ timeout: 20_000 });
+  await speak.click();
+  await expect(page.getByRole("button", { name: "Finish & respond" })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => {
+    const events = (window as Window & { __e2eClientMessages?: Array<{ type: string }> }).__e2eClientMessages ?? [];
+    return events.some((event) => event.type === "binary_audio");
+  })).toBeTruthy();
+
+  await page.evaluate(() => (window as Window & { __e2eSockets?: WebSocket[] }).__e2eSockets?.at(-1)?.close());
+  await expect(page.locator('.session-meta span[aria-live="polite"]')).toContainText("Connection lost", { timeout: 10_000 });
+  await expect(page.getByRole("button", { name: "Finish & respond" })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("button", { name: "Finish & respond" }).click();
+  const retry = page.getByRole("button", { name: "Retry saved answer upload" });
+  await expect(retry).toBeVisible();
+  await expect(retry).toBeEnabled({ timeout: 20_000 });
+  await retry.click();
+
+  await expect(page.locator(".transcript-line.user")).toHaveCount(1, { timeout: 20_000 });
+  await expect(page.locator(".transcript-line.user").first()).toContainText(answerText);
+  const id = await activeExamId(page);
+  const progress = await page.request.get(`http://127.0.0.1:8100/__e2e/progress/${id}`, {
+    headers: { "X-E2E-Control": "local-e2e-control-token-only" },
+  });
+  expect((await progress.json()).answer_count).toBe(1);
 });
 
 test("microphone denial is surfaced without accepting a candidate answer", async ({ page }) => {

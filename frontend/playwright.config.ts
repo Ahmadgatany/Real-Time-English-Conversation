@@ -24,6 +24,7 @@ const sharedEnv = {
   REQUEST_RATE_LIMIT: "10000",
   REQUEST_RATE_WINDOW_SECONDS: "60",
   REALTIME_PROVIDER: "legacy",
+  IELTS_TTS_MODE: "legacy",
   E2E_FAIL_FIRST_TTS: "1",
   NEXT_PUBLIC_API_URL: "http://127.0.0.1:8100",
   NEXT_PUBLIC_WS_URL: "ws://127.0.0.1:8100/ws/conversation",

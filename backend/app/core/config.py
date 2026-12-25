@@ -15,13 +15,17 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 class Settings:
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.6-flash"
-    gemini_tts_model: str = "gemini-2.5-flash-preview-tts"
-    gemini_tts_voice: str = "Kore"
+    gemini_tts_model: str = "gemini-3.8-flash-tts"
+    gemini_tts_voice: str = "Charon"
+    gemini_tts_style: str = "A calm, natural IELTS examiner speaking clear, conversational English with a warm professional tone and measured pacing."
+    ielts_tts_mode: str = "streaming"
+    ielts_response_pause_ms: int = 0
     realtime_provider: str = "live"
     realtime_fallback_provider: str = "legacy"
     audio_transport_mode: str = "incremental"
     gemini_live_model: str = "gemini-3.8-live"
-    gemini_transcribe_model: str = "gemini-3.5-transcribe-live"
+    gemini_transcribe_model: str = "gemini-3.5-transcribe"
+    gemini_live_transcribe_model: str = "gemini-3.5-transcribe-live"
     gemini_live_voice: str = "Kore"
     cors_origins: tuple[str, ...] = ("http://localhost:3000",)
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1", "testserver")
@@ -113,8 +117,14 @@ def get_settings() -> Settings:
     return Settings(
         gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
-        gemini_tts_model=os.getenv("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts"),
-        gemini_tts_voice=os.getenv("GEMINI_TTS_VOICE", "Kore"),
+        gemini_tts_model=os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-tts"),
+        gemini_tts_voice=os.getenv("GEMINI_TTS_VOICE", "Charon"),
+        gemini_tts_style=os.getenv(
+            "GEMINI_TTS_STYLE",
+            "A calm, natural IELTS examiner speaking clear, conversational English with a warm professional tone and measured pacing.",
+        ),
+        ielts_tts_mode=os.getenv("IELTS_TTS_MODE", "streaming").strip().lower(),
+        ielts_response_pause_ms=max(0, int(os.getenv("IELTS_RESPONSE_PAUSE_MS", "0"))),
         realtime_provider=os.getenv("REALTIME_PROVIDER", "live").lower(),
         realtime_fallback_provider=os.getenv("REALTIME_FALLBACK_PROVIDER", "legacy").lower(),
         audio_transport_mode=(
@@ -123,7 +133,8 @@ def get_settings() -> Settings:
             else "incremental"
         ),
         gemini_live_model=os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live"),
-        gemini_transcribe_model=os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe-live"),
+        gemini_transcribe_model=os.getenv("GEMINI_TRANSCRIBE_MODEL", "gemini-3.5-transcribe"),
+        gemini_live_transcribe_model=os.getenv("GEMINI_LIVE_TRANSCRIBE_MODEL", "gemini-3.5-transcribe-live"),
         gemini_live_voice=os.getenv("GEMINI_LIVE_VOICE", os.getenv("GEMINI_TTS_VOICE", "Kore")),
         cors_origins=origins or ("http://localhost:3000",),
         allowed_hosts=allowed_hosts or ("localhost", "127.0.0.1", "testserver"),

@@ -39,9 +39,10 @@ class DeterministicProvider:
 	async def respond(self, messages: list[dict[str, str]]) -> str:
 		text = " ".join(message.get("content", "") for message in messages)
 		if "criteria" in text and "fluency_coherence" in text:
+			example = "I enjoy learning English" if "I enjoy learning English" in text else ""
 			return json.dumps({
 				"criteria": {
-					"fluency_coherence": {"band_estimate": 6, "explanation": "Ideas are connected in the recorded answers.", "strengths": ["Answers include reasons."], "improvements": ["Extend one answer with an example."], "examples": ["I enjoy learning English"]},
+					"fluency_coherence": {"band_estimate": 6, "explanation": "Ideas are connected in the recorded answers.", "strengths": ["Answers include reasons."], "improvements": ["Extend one answer with an example."], "examples": [example] if example else []},
 					"lexical_resource": {"band_estimate": 5.5, "explanation": "The transcript uses relevant vocabulary.", "strengths": ["Relevant topic words are used."], "improvements": ["Add more precise descriptors."], "examples": []},
 					"grammatical_range_accuracy": {"band_estimate": 6, "explanation": "The transcript contains clear complete sentences.", "strengths": ["Complete sentences communicate meaning."], "improvements": ["Vary sentence openings."], "examples": []},
 				},

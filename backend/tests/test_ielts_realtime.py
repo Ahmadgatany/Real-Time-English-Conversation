@@ -40,6 +40,11 @@ class FailingPromptWebSocket(FakeWebSocket):
         await super().send_json(event)
 
 
+class DisconnectingAudioWebSocket(FakeWebSocket):
+    async def send_bytes(self, _audio):
+        raise WebSocketDisconnect(code=1000)
+
+
 async def acknowledge_last_prompt(connection, websocket):
     prompt = next(event for event in reversed(websocket.events) if event.get("type") == "voice_mode")
     await connection._handle_event({"type": "exam_prompt_played", "promptId": prompt["promptId"]})
@@ -47,7 +52,7 @@ async def acknowledge_last_prompt(connection, websocket):
 
 class FakeProvider:
     def __init__(self):
-        self.settings = Settings()
+        self.settings = Settings(ielts_tts_mode="legacy")
 
 
 class FailingTTSProvider(FakeProvider):
@@ -59,6 +64,25 @@ class FailingTTSProvider(FakeProvider):
 class SuccessfulTTSProvider(FakeProvider):
     async def synthesize(self, text):
         yield text.encode("utf-8")
+
+
+class StreamingSettingsProvider(FakeProvider):
+    def __init__(self):
+        self.settings = Settings(ielts_tts_mode="streaming")
+
+
+class FakeIELTSStreamTTS:
+    def __init__(self, chunks=(b"\x01\x00", b"\x02\x00"), fail_after=None):
+        self.chunks = chunks
+        self.fail_after = fail_after
+        self.texts = []
+
+    async def stream(self, text):
+        self.texts.append(text)
+        for index, chunk in enumerate(self.chunks):
+            if self.fail_after is not None and index == self.fail_after:
+                raise RuntimeError("stream interrupted")
+            yield chunk
 
 
 class FailingSession:
@@ -436,6 +460,164 @@ def test_tts_audio_uses_the_exact_prompt_text_and_waits_for_playback_ack():
         await connection._handle_event({"type": "exam_prompt_played", "promptId": prompt["promptId"]})
         assert websocket.events[-1]["type"] == "ready"
         assert connection.active_exam_prompt_id is None
+
+    asyncio.run(scenario())
+
+
+def test_ielts_stream_sends_pcm_deltas_in_order_and_correlates_playback_ack():
+    async def scenario():
+        websocket = FakeWebSocket()
+        connection = RealtimeConnection(websocket, SessionManager(), StreamingSettingsProvider(), mode="ielts")
+        stream = FakeIELTSStreamTTS()
+        connection.ielts_tts = stream
+        await connection._start_ielts_exam()
+        prompt = next(e for e in websocket.events if e.get("type") == "assistant_text")
+        start = next(e for e in websocket.events if e.get("type") == "audio_start")
+        chunks = [e for e in websocket.events if e.get("type") == "audio_chunk"]
+        end = next(e for e in websocket.events if e.get("type") == "audio_end")
+        assert stream.texts == [prompt["text"]]
+        assert start["promptId"] == end["promptId"] == prompt["promptId"]
+        assert start["mimeType"] == "audio/pcm;rate=24000"
+        assert start["pcmFormat"] == "s16le" and start["channels"] == 1
+        assert [chunk["sequence"] for chunk in chunks] == [0, 1]
+        assert [event for event in websocket.events if event.get("type") == "audio_chunk"][0]["streamId"] == end["streamId"]
+        assert websocket.audio == [b"\x01\x00", b"\x02\x00"]
+        assert not any(event.get("type") == "ready" for event in websocket.events)
+        report = next(e for e in websocket.events if e.get("type") == "latency_metrics")
+        assert report["endOfSpeechToFirstAudioMs"] is not None
+        assert report["audioGenerationCompleteMs"] >= report["endOfSpeechToFirstAudioMs"]
+        await connection._handle_event({"type": "exam_prompt_played", "promptId": "stale"})
+        assert connection.active_exam_prompt_id == prompt["promptId"]
+        await connection._handle_event({"type": "exam_prompt_played", "promptId": prompt["promptId"]})
+        assert websocket.events[-1]["type"] == "ready"
+        ready_count = sum(event.get("type") == "ready" for event in websocket.events)
+        state_count = sum(event.get("type") == "exam_state" for event in websocket.events)
+        await connection._handle_event({"type": "exam_prompt_played", "promptId": prompt["promptId"]})
+        assert sum(event.get("type") == "ready" for event in websocket.events) == ready_count
+        assert sum(event.get("type") == "exam_state" for event in websocket.events) == state_count
+
+    asyncio.run(scenario())
+
+
+def test_ielts_audio_end_precedes_slow_usage_persistence_and_ack_remains_live():
+    async def scenario():
+        websocket = FakeWebSocket()
+        connection = RealtimeConnection(websocket, SessionManager(), StreamingSettingsProvider(), mode="ielts")
+        connection.ielts_tts = FakeIELTSStreamTTS()
+        usage_started = asyncio.Event()
+        finish_usage = asyncio.Event()
+
+        async def slow_usage(*_args, **_kwargs):
+            usage_started.set()
+            await finish_usage.wait()
+
+        connection._persist_usage = slow_usage
+        sending = asyncio.create_task(connection._start_ielts_exam())
+        await asyncio.wait_for(usage_started.wait(), timeout=2)
+        prompt = next(event for event in websocket.events if event.get("type") == "assistant_text")
+        end = next(event for event in websocket.events if event.get("type") == "audio_end")
+        assert end["promptId"] == prompt["promptId"]
+        assert sending.done()
+
+        await connection._handle_event({"type": "exam_prompt_played", "promptId": prompt["promptId"]})
+        assert connection.active_exam_prompt_id is None
+        assert websocket.events[-1]["type"] == "ready"
+
+        finish_usage.set()
+        await sending
+        await asyncio.gather(*tuple(connection.ielts_tts_usage_tasks))
+
+    asyncio.run(scenario())
+
+
+def test_ielts_usage_persistence_failure_does_not_interrupt_completed_audio():
+    async def scenario():
+        websocket = FakeWebSocket()
+        connection = RealtimeConnection(websocket, SessionManager(), StreamingSettingsProvider(), mode="ielts")
+        connection.ielts_tts = FakeIELTSStreamTTS()
+
+        async def failed_usage(*_args, **_kwargs):
+            raise RuntimeError("database unavailable")
+
+        connection._persist_usage = failed_usage
+        await connection._start_ielts_exam()
+        await asyncio.gather(*tuple(connection.ielts_tts_usage_tasks))
+        prompt = next(event for event in websocket.events if event.get("type") == "assistant_text")
+        end = next(event for event in websocket.events if event.get("type") == "audio_end")
+        assert end["promptId"] == prompt["promptId"]
+        assert end.get("interrupted") is not True
+        assert not any(event.get("type") == "exam_prompt_audio_error" for event in websocket.events)
+        assert connection.active_exam_prompt_id == prompt["promptId"]
+
+    asyncio.run(scenario())
+
+
+def test_ielts_stream_disconnect_does_not_acknowledge_prompt_or_emit_success():
+    async def scenario():
+        websocket = DisconnectingAudioWebSocket()
+        connection = RealtimeConnection(websocket, SessionManager(), StreamingSettingsProvider(), mode="ielts")
+        connection.ielts_tts = FakeIELTSStreamTTS()
+        with pytest.raises(WebSocketDisconnect):
+            await connection._start_ielts_exam()
+        assert connection.active_exam_prompt_id is not None
+        assert not any(event.get("type") == "exam_prompt_audio_error" for event in websocket.events)
+        assert not any(event.get("type") == "ready" for event in websocket.events)
+
+    asyncio.run(scenario())
+
+
+def test_ielts_stream_failure_does_not_mark_prompt_played_and_retry_reuses_prompt_id():
+    async def scenario():
+        websocket = FakeWebSocket()
+        connection = RealtimeConnection(websocket, SessionManager(), StreamingSettingsProvider(), mode="ielts")
+        connection.ielts_tts = FakeIELTSStreamTTS(fail_after=1)
+        await connection._start_ielts_exam()
+        prompt = next(e for e in websocket.events if e.get("type") == "assistant_text")
+        failure = next(e for e in websocket.events if e.get("type") == "exam_prompt_audio_error")
+        assert failure["promptId"] == prompt["promptId"]
+        assert connection.active_exam_prompt_id == prompt["promptId"]
+        assert not any(e.get("type") == "ready" for e in websocket.events)
+        connection.ielts_tts = FakeIELTSStreamTTS()
+        await connection._handle_event({"type": "exam_prompt_retry", "promptId": prompt["promptId"]})
+        retry_start = [e for e in websocket.events if e.get("type") == "audio_start"][-1]
+        assert retry_start["promptId"] == prompt["promptId"]
+        before = len(websocket.events)
+        await connection._handle_event({"type": "exam_prompt_retry", "promptId": "old-prompt"})
+        assert len(websocket.events) == before
+        assert connection.active_exam_prompt_id == prompt["promptId"]
+
+    asyncio.run(scenario())
+
+
+def test_ielts_legacy_tts_rollback_can_be_selected():
+    connection = RealtimeConnection(FakeWebSocket(), SessionManager(), SuccessfulTTSProvider(), mode="ielts")
+    assert connection.ielts_tts is None
+
+
+def test_legacy_ielts_retry_reuses_the_active_prompt_id():
+    class RetryProvider(FakeProvider):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        async def synthesize(self, _text):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("first attempt failed")
+            yield b"retry-audio"
+
+    async def scenario():
+        websocket = FakeWebSocket()
+        provider = RetryProvider()
+        connection = RealtimeConnection(websocket, SessionManager(), provider, mode="ielts")
+        await connection._start_ielts_exam()
+        initial_prompt = next(event for event in websocket.events if event.get("type") == "assistant_text")
+        await connection._handle_event({"type": "exam_prompt_retry", "promptId": initial_prompt["promptId"]})
+        retry_text = [event for event in websocket.events if event.get("type") == "assistant_text"][-1]
+        retry_start = [event for event in websocket.events if event.get("type") == "audio_start"][-1]
+        assert retry_text["promptId"] == retry_start["promptId"] == initial_prompt["promptId"]
+        assert websocket.audio == [b"retry-audio"]
+        assert connection.active_exam_prompt_id == initial_prompt["promptId"]
 
     asyncio.run(scenario())
 

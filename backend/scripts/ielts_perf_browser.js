@@ -4,11 +4,11 @@
   window.__ieltsPerfInstalled = true;
   const NativeWebSocket = window.WebSocket;
   const nativeSend = NativeWebSocket.prototype.send;
-  let conversationId = "", sessionId = "", promptId = "", audioPromptId = "";
+  let conversationId = "", sessionId = "", promptId = "", audioPromptId = "", turnId = "";
   let firstAudioReceived = false;
   const emit = (event, fields = {}) => console.info("IELTS_PERF " + JSON.stringify({
     component: "browser", event, wall_ms: Date.now(), mono_ms: Number(performance.now().toFixed(3)),
-    conversation_id: conversationId, session_id: sessionId, prompt_id: fields.prompt_id ?? promptId,
+    conversation_id: conversationId, session_id: sessionId, turn_id: fields.turn_id ?? turnId, prompt_id: fields.prompt_id ?? promptId,
     ...fields,
   }));
   function InstrumentedWebSocket(url, protocols) {
@@ -21,9 +21,18 @@
       if (typeof data === "string") {
         try {
           const msg = JSON.parse(data);
-          if (msg.type === "audio_start") emit("recording_finalized", { stage: "recording" });
-          if (msg.type === "audio_start") emit("upload_started", { stage: "upload" });
-          if (msg.type === "audio_end") emit("upload_end_sent", { stage: "upload" });
+          if (msg.type === "audio_start") {
+            turnId = crypto.randomUUID();
+            msg.perfTurnId = turnId;
+            data = JSON.stringify(msg);
+            emit("recording_finalized", { stage: "recording" });
+            emit("upload_started", { stage: "upload" });
+          }
+          if (msg.type === "audio_end") {
+            msg.perfTurnId = turnId;
+            data = JSON.stringify(msg);
+            emit("upload_end_sent", { stage: "upload" });
+          }
           if (msg.type === "exam_prompt_played") emit("prompt_ack_sent", { stage: "prompt_ack", prompt_id: msg.promptId || promptId });
         } catch {}
       }
@@ -34,7 +43,7 @@
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === "session_ready") { sessionId = msg.sessionId || ""; emit("session_ready"); }
-          if (msg.type === "assistant_text") { promptId = msg.promptId || promptId; emit("prompt_text_received", { stage: "prompt_text" }); }
+          if (msg.type === "assistant_text") { promptId = msg.promptId || promptId; emit("prompt_text_received", { stage: "prompt_text", prompt_id: promptId }); }
           if (msg.type === "audio_start") { audioPromptId = msg.promptId || promptId; firstAudioReceived = false; emit("audio_start_received", { stage: "audio_transfer", prompt_id: audioPromptId }); }
           if (msg.type === "audio_end") emit("audio_transfer_completed", { stage: "audio_transfer", prompt_id: msg.promptId || audioPromptId });
           if (msg.type === "exam_state") emit("exam_state_received", { stage: "exam_state" });
@@ -50,6 +59,22 @@
   Object.setPrototypeOf(InstrumentedWebSocket, NativeWebSocket);
   window.WebSocket = InstrumentedWebSocket;
 
+  const renderedPromptIds = new Set();
+  const assistantTextObserver = new MutationObserver((records) => {
+    for (const record of records) for (const node of record.addedNodes) {
+      if (!(node instanceof Element)) continue;
+      const lines = [node, ...node.querySelectorAll(".transcript-line.assistant")];
+      for (const line of lines) {
+        if (!line.matches?.(".transcript-line.assistant")) continue;
+        const key = promptId || `${turnId}:assistant_text`;
+        if (renderedPromptIds.has(key)) continue;
+        renderedPromptIds.add(key);
+        emit("assistant_text_rendered", { stage: "text_render", prompt_id: promptId || "" });
+      }
+    }
+  });
+  assistantTextObserver.observe(document.documentElement, { childList: true, subtree: true });
+
   const resume = AudioContext.prototype.resume;
   AudioContext.prototype.resume = function (...args) {
     const started = performance.now();
@@ -59,7 +84,7 @@
   AudioContext.prototype.decodeAudioData = function (...args) {
     const started = performance.now();
     const result = decode.apply(this, args);
-    if (result?.then) return result.then((value) => { emit("wav_decode_completed", { stage: "decode", duration_ms: Number((performance.now() - started).toFixed(3)) }); return value; });
+    if (result?.then) return result.then((value) => { emit("audio_decode_completed", { stage: "decode", duration_ms: Number((performance.now() - started).toFixed(3)), prompt_id: audioPromptId || promptId }); return value; }, (error) => { emit("audio_decode_failed", { stage: "decode", duration_ms: Number((performance.now() - started).toFixed(3)), error_name: error?.name || "unknown", prompt_id: audioPromptId || promptId }); throw error; });
     return result;
   };
   const sourceProto = AudioBufferSourceNode.prototype;

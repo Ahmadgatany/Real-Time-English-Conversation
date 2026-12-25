@@ -15,9 +15,10 @@ from app.services.ai.providers import GeminiProviderError
 
 
 class GeminiLiveSession:
-    def __init__(self, settings: Settings, *, system_instruction: str) -> None:
+    def __init__(self, settings: Settings, *, system_instruction: str, transcription_only: bool = False) -> None:
         self.settings = settings
         self.system_instruction = system_instruction
+        self.transcription_only = transcription_only
         self._socket: Any | None = None
 
     async def connect(self) -> None:
@@ -33,19 +34,19 @@ class GeminiLiveSession:
             f"?key={self.settings.gemini_api_key}"
         )
         self._socket = await connect(endpoint, open_timeout=self.settings.gemini_timeout_seconds)
-        await self._socket.send(json.dumps({"setup": {
-            "model": f"models/{self.settings.gemini_live_model}",
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {
-                    "voiceName": self.settings.gemini_live_voice,
-                }}},
-            },
-            "systemInstruction": {"parts": [{"text": self.system_instruction}]},
-            "inputAudioTranscription": {},
-            "outputAudioTranscription": {},
+        setup: dict[str, Any] = {
+            "model": f"models/{self.settings.gemini_live_transcribe_model if self.transcription_only else self.settings.gemini_live_model}",
+            "generationConfig": {"responseModalities": ["TEXT"] if self.transcription_only else ["AUDIO"]},
+            "inputAudioTranscription": {"languageCodes": ["en-US"]} if self.transcription_only else {},
             "realtimeInputConfig": {"automaticActivityDetection": {"disabled": True}},
-        }}))
+        }
+        if not self.transcription_only:
+            setup["generationConfig"]["speechConfig"] = {"voiceConfig": {"prebuiltVoiceConfig": {
+                "voiceName": self.settings.gemini_live_voice,
+            }}}
+            setup["systemInstruction"] = {"parts": [{"text": self.system_instruction}]}
+            setup["outputAudioTranscription"] = {}
+        await self._socket.send(json.dumps({"setup": setup}))
         # A setupComplete message is required before realtime input.
         setup = json.loads(await self._socket.recv())
         if "setupComplete" not in setup:

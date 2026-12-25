@@ -5,7 +5,7 @@ import logging
 import time
 from datetime import UTC, datetime
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -14,6 +14,8 @@ from app.core.config import Settings
 from app.core.observability import cost_estimate, metrics
 from app.db.models import Conversation, Message, UsageRecord
 from app.services.ai.live import GeminiLiveSession
+from app.services.ai.ielts_streaming_tts import IELTSStreamingTTS, IELTSStreamingTTSError
+from app.services.ai.ielts_stt import IELTSInstrumentedSTT
 from app.services.ai.providers import GeminiProvider, GeminiProviderError
 from app.services.conversation.engine import ConversationEngine
 from app.services.conversation.lifecycle import (
@@ -51,8 +53,14 @@ class RealtimeConnection:
         self.session_manager = session_manager
         self.ai_provider = ai_provider
         self.mode = mode
+        self.ielts_stt = IELTSInstrumentedSTT(ai_provider.settings, ai_provider) if mode == "ielts" and isinstance(ai_provider, GeminiProvider) else None
         self.voice_mode = voice_mode if voice_mode in {"gemini", "browser"} else "gemini"
         self.settings: Settings = ai_provider.settings
+        self.ielts_tts = IELTSStreamingTTS(self.settings) if mode == "ielts" and self.settings.ielts_tts_mode == "streaming" else None
+        self.ielts_tts_lock = asyncio.Lock()
+        self.ielts_audio_stream_sequence = 0
+        self.active_exam_prompt_text: str | None = None
+        self.ielts_tts_usage_tasks: set[asyncio.Task[None]] = set()
         self.audio_transport_mode = self.settings.audio_transport_mode if self.settings.audio_transport_mode in {"incremental", "buffered"} else "incremental"
         self.conversation_engine = conversation_engine or ConversationEngine(self.settings, ai_provider)
         saved_exam = persistent_conversation.exam_state if persistent_conversation and mode == "ielts" else None
@@ -94,7 +102,10 @@ class RealtimeConnection:
         self.general_session_expired = False
         self.ielts_transition_lock = asyncio.Lock()
         self.recording_exam_position: tuple[IELTSState, int, int, int, int] | None = None
+        self.active_ielts_turn_id: str | None = None
+        self.processing_ielts_turn_id: str | None = None
         self.active_exam_prompt_id: str | None = None
+        self.active_exam_turn_id: str | None = None
         self.active_exam_prompt_event: str | None = None
         self.part2_preparation_pending = False
         self.live_session: GeminiLiveSession | None = None
@@ -106,6 +117,7 @@ class RealtimeConnection:
         self.live_transcript = ""
         self.live_response_text = ""
         self.live_input_audio = bytearray()
+        self.live_exam_expected_state: IELTSState | tuple[IELTSState, int, int, int, int] | None = None
         self.live_failed = False
         self.turn_started_at: float | None = None
         self.turn_started_wall: float | None = None
@@ -129,7 +141,12 @@ class RealtimeConnection:
                 self.session.add_message(message.role, message.text)
             self.message_sequence = max(message.sequence for message in self.persistent_conversation.messages) + 1
             logger.info("Recovered realtime session messages=%d", len(self.session.messages))
-        transport = "live_pcm" if await self._start_live_if_enabled() else "legacy_turns"
+        live_enabled = await self._start_live_if_enabled()
+        transport = (
+            "live_transcribe_pcm" if live_enabled and self.mode == "ielts"
+            else "live_pcm" if live_enabled
+            else "legacy_turns"
+        )
         logger.info("Realtime session ready mode=%s transport=%s", self.mode, transport)
         try:
             await self.websocket.send_json({
@@ -138,11 +155,11 @@ class RealtimeConnection:
                 "voiceMode": self.voice_mode,
                 "transport": transport,
                 "provider": "gemini",
-                "model": self.settings.gemini_live_model if transport == "live_pcm" else self.settings.gemini_model,
+                "model": self.settings.gemini_live_transcribe_model if transport == "live_transcribe_pcm" else self.settings.gemini_live_model if transport == "live_pcm" else self.settings.gemini_transcribe_model if self.mode == "ielts" else self.settings.gemini_model,
                 "streamingMode": (
-                    "incremental_gemini_live_pcm" if self.audio_transport_mode == "incremental" else "buffered_gemini_live_pcm_output"
-                ) if transport == "live_pcm" else "legacy_buffered_turns",
-                "outputTransportMode": self.audio_transport_mode if transport == "live_pcm" else "legacy",
+                    "streaming_gemini_live_transcription" if transport == "live_transcribe_pcm" else "incremental_gemini_live_pcm" if self.audio_transport_mode == "incremental" else "buffered_gemini_live_pcm_output"
+                ) if transport in {"live_pcm", "live_transcribe_pcm"} else "legacy_buffered_turns",
+                "outputTransportMode": "transcription_only" if transport == "live_transcribe_pcm" else self.audio_transport_mode if transport == "live_pcm" else "legacy",
                 "latencyConfig": {
                     "sampleRateHz": 24_000,
                     "channels": 1,
@@ -201,6 +218,9 @@ class RealtimeConnection:
             logger.exception("Realtime conversation failed")
             await self._send_error("The conversation could not be completed")
         finally:
+            disconnect_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+            if self.ielts_exam and disconnect_turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=websocket_disconnect processing=%s", disconnect_turn_id, bool(self.processing_task and not self.processing_task.done()))
             await self._cancel_processing(send_event=False)
             self.audio_buffer.clear()
             self.live_transcript = ""
@@ -278,6 +298,20 @@ class RealtimeConnection:
         if not await self._ensure_general_session_active():
             return
         event_type = event.get("type")
+        if event_type == "exam_prompt_retry" and self.ielts_exam:
+            prompt_id = event.get("promptId")
+            if (isinstance(prompt_id, str) and prompt_id == self.active_exam_prompt_id
+                    and self.active_exam_prompt_text):
+                if self.ielts_tts:
+                    await self._send_ielts_streaming_response(self.active_exam_prompt_text, prompt_id)
+                else:
+                    await self._send_assistant_response(
+                        self.active_exam_prompt_text,
+                        self.active_exam_prompt_event or "ready",
+                        persist=False,
+                        prompt_id_override=prompt_id,
+                    )
+            return
         if event_type == "audio_start":
             if self.ielts_exam and self.active_exam_prompt_id is not None:
                 await self.websocket.send_json({"type": "exam_wait", "message": "Please listen to the examiner's question first."})
@@ -291,18 +325,38 @@ class RealtimeConnection:
                     and not self.processing_task.done()):
                 await self.websocket.send_json({"type": "exam_wait", "message": "The previous answer is still being processed."})
                 return
+            if self.ielts_exam and self.processing_ielts_turn_id is not None:
+                await self.websocket.send_json({"type": "exam_wait", "message": "The previous answer is still being processed."})
+                return
             await self._cancel_processing(send_event=True)
             self.audio_buffer.clear()
             self.content_type = event.get("contentType", "audio/webm")
             self.recording_exam_position = self.ielts_exam.input_position() if self.ielts_exam else None
+            if self.ielts_exam:
+                supplied_turn_id = event.get("turnId")
+                try:
+                    self.active_ielts_turn_id = str(uuid4() if supplied_turn_id is None else UUID(str(supplied_turn_id)))
+                except (ValueError, TypeError, AttributeError):
+                    self.active_ielts_turn_id = str(uuid4())
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=audio_start content_type=%s", self.active_ielts_turn_id, self.content_type.split(";", 1)[0])
             if self.live_session is None:
                 self.live_failed = False
             if self.live_session:
                 await self.live_session.start_activity()
                 await self._cache_session_state("listening")
         elif event_type == "audio_end":
+            turn_id = self.active_ielts_turn_id if self.ielts_exam else None
+            if self.ielts_exam:
+                supplied_turn_id = event.get("turnId")
+                if isinstance(supplied_turn_id, str) and supplied_turn_id != turn_id:
+                    logger.warning("IELTS_TURN_EVENT turn_id=%s event=turn_id_mismatch", turn_id or "missing")
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=audio_end_received audio_bytes=%d content_type=%s client_stop_epoch_ms=%s", turn_id or "missing", len(self.audio_buffer), self.content_type.split(";", 1)[0], event.get("client_stop_epoch_ms", "unavailable"))
             self._start_latency_turn()
             if self.live_session:
+                if self.ielts_exam:
+                    self.live_exam_expected_state = self.recording_exam_position
+                    self.recording_exam_position = None
+                    self.processing_ielts_turn_id = turn_id
                 self.turn_gemini_started_at = time.perf_counter()
                 await self.live_session.end_activity()
                 await self._cache_session_state("thinking")
@@ -315,7 +369,8 @@ class RealtimeConnection:
             expected_state = self.recording_exam_position
             self.recording_exam_position = None
             if self.processing_task is None or self.processing_task.done():
-                self.processing_task = asyncio.create_task(self._process_utterance(expected_state))
+                self.processing_ielts_turn_id = turn_id
+                self.processing_task = asyncio.create_task(self._process_utterance(expected_state, turn_id=turn_id))
             elif self.ielts_exam:
                 self.audio_buffer.clear()
                 await self.websocket.send_json({"type": "exam_wait", "message": "The previous answer is still being processed."})
@@ -339,9 +394,25 @@ class RealtimeConnection:
                 await self._send_assistant_response(turn.prompt, "exam_finished" if turn.state.value == "FINISHED" else "ready")
 
     async def _start_live_if_enabled(self) -> bool:
-        # IELTS prompts are deterministic and deliberately stay on the legacy
-        # pipeline until its live examiner state machine is migrated separately.
-        if self.settings.realtime_provider != "live" or self.mode == "ielts":
+        if self.mode == "ielts":
+            try:
+                self.live_session = GeminiLiveSession(
+                    self.settings,
+                    system_instruction="",
+                    transcription_only=True,
+                )
+                await asyncio.wait_for(
+                    self.live_session.connect(),
+                    timeout=min(self.settings.gemini_timeout_seconds, 8.0),
+                )
+                self.live_receiver_task = asyncio.create_task(self._receive_live_events())
+                return True
+            except Exception as error:  # noqa: BLE001 - Use the batch IELTS STT path if Live setup fails.
+                self.live_session = None
+                logger.warning("Gemini Live IELTS transcription unavailable; using batch transcription: %s", error)
+                metrics.increment("realtime.live.ielts_transcription_fallbacks")
+                return False
+        if self.settings.realtime_provider != "live":
             return False
         try:
             self.live_session = GeminiLiveSession(
@@ -374,7 +445,13 @@ class RealtimeConnection:
                 input_transcript = content.get("inputTranscription", {}).get("text", "")
                 if input_transcript:
                     self.live_transcript += input_transcript
-                    await self.websocket.send_json({"type": "transcript_delta", "text": input_transcript})
+                    if self.ielts_exam:
+                        # Gemini Transcribe Live finalizes the manually ended
+                        # utterance with inputTranscription; it does not emit
+                        # the ordinary model turnComplete event.
+                        await self._complete_live_ielts_transcription()
+                    else:
+                        await self.websocket.send_json({"type": "transcript_delta", "text": input_transcript})
                 output_transcript = content.get("outputTranscription", {}).get("text", "")
                 if output_transcript:
                     self._mark_first_text()
@@ -426,9 +503,12 @@ class RealtimeConnection:
                     await self.websocket.send_json({"type": "response_interrupted"})
                 if content.get("turnComplete"):
                     self.turn_audio_generation_complete_at = time.perf_counter()
-                    if self.audio_transport_mode == "buffered":
+                    if self.ielts_exam:
+                        await self._complete_live_ielts_transcription()
+                    elif self.audio_transport_mode == "buffered":
                         await self._flush_buffered_live_audio()
-                    await self._complete_live_turn()
+                    if not self.ielts_exam:
+                        await self._complete_live_turn()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -446,6 +526,9 @@ class RealtimeConnection:
         live, self.live_session = self.live_session, None
         self.buffered_live_audio_chunks.clear()
         had_audio = bool(self.live_input_audio)
+        completed_ielts_audio = bool(self.ielts_exam and self.live_exam_expected_state is not None)
+        expected_exam_state = self.live_exam_expected_state
+        turn_id = self.processing_ielts_turn_id or self.active_ielts_turn_id
         if self.live_audio_open:
             try:
                 await self._end_live_audio_stream(interrupted=True)
@@ -473,7 +556,20 @@ class RealtimeConnection:
         if pcm and self.session:
             self.audio_buffer = bytearray(pcm)
             self.content_type = "audio/pcm;rate=16000"
-            self.processing_task = asyncio.create_task(self._process_utterance())
+            if completed_ielts_audio:
+                self.live_exam_expected_state = None
+                self.processing_ielts_turn_id = turn_id
+                self.processing_task = asyncio.create_task(
+                    self._process_utterance(expected_exam_state, turn_id=turn_id)
+                )
+            elif self.ielts_exam:
+                self.audio_buffer.clear()
+            else:
+                self.processing_task = asyncio.create_task(self._process_utterance())
+        if self.ielts_exam and not completed_ielts_audio:
+            self.recording_exam_position = None
+            self.live_exam_expected_state = None
+            self.active_ielts_turn_id = None
 
     async def _flush_buffered_live_audio(self) -> None:
         chunks = self.buffered_live_audio_chunks
@@ -538,6 +634,33 @@ class RealtimeConnection:
         await self._send_latency_report()
         await self._cache_session_state("ready")
 
+    async def _complete_live_ielts_transcription(self) -> None:
+        transcript = self.live_transcript.strip()
+        expected_state = self.live_exam_expected_state
+        turn_id = self.processing_ielts_turn_id
+        if not transcript and expected_state is None and turn_id is None:
+            return
+        self.live_transcript = ""
+        self.live_input_audio.clear()
+        self.live_exam_expected_state = None
+        if not transcript:
+            if turn_id:
+                logger.warning("IELTS_TURN_EVENT turn_id=%s event=live_stt_empty", turn_id)
+            self.processing_ielts_turn_id = None
+            await self.websocket.send_json({"type": "transcript", "text": ""})
+            await self.websocket.send_json({"type": "ready"})
+            return
+        if turn_id:
+            logger.info("IELTS_TURN_EVENT turn_id=%s event=live_stt_complete outcome=success transcript_chars=%d", turn_id, len(transcript))
+        metrics.increment("realtime.transcription.turns")
+        await self._persist_usage("transcription", stt_seconds=0, characters=len(transcript))
+        await self.websocket.send_json({"type": "transcript", "text": transcript})
+        try:
+            await self._handle_ielts_transcript(transcript, expected_state, turn_id=turn_id)
+        finally:
+            if self.processing_ielts_turn_id == turn_id:
+                self.processing_ielts_turn_id = None
+
     async def _end_live_audio_stream(self, *, interrupted: bool = False) -> None:
         await self.websocket.send_json({
             "type": "audio_end",
@@ -562,26 +685,47 @@ class RealtimeConnection:
     async def _process_utterance(
         self,
         expected_exam_state: IELTSState | tuple[IELTSState, int, int, int, int] | None = None,
+        *,
+        turn_id: str | None = None,
     ) -> None:
         if not await self._ensure_general_session_active():
             return
         if not self.audio_buffer or not self.session:
+            if turn_id:
+                logger.warning("IELTS_TURN_EVENT turn_id=%s event=processing_skipped reason=audio_or_session_missing", turn_id)
+                if self.processing_ielts_turn_id == turn_id:
+                    self.processing_ielts_turn_id = None
             return
         audio = bytes(self.audio_buffer)
         self.audio_buffer.clear()
+        stage_started = time.perf_counter()
         try:
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=audio_finalized audio_bytes=%d content_type=%s", turn_id, len(audio), self.content_type.split(";", 1)[0])
             await self.websocket.send_json({"type": "processing"})
-            transcript = await self.ai_provider.transcribe(audio, self.content_type)
+            stt_started = time.perf_counter()
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=stt_request_started", turn_id)
+            if turn_id and self.ielts_stt:
+                transcript = await self.ielts_stt.transcribe(audio, self.content_type, turn_id)
+            else:
+                transcript = await self.ai_provider.transcribe(audio, self.content_type, **({"turn_id": turn_id} if turn_id else {}))
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=stt_complete duration_ms=%.2f outcome=%s", turn_id, (time.perf_counter() - stt_started) * 1000, "success")
             if not await self._ensure_general_session_active():
                 return
             metrics.increment("realtime.transcription.turns")
             await self._persist_usage("transcription", stt_seconds=0, characters=0)
             if not transcript:
+                if turn_id:
+                    logger.info("IELTS_TURN_EVENT turn_id=%s event=transcript_empty outcome=ready", turn_id)
                 await self.websocket.send_json({"type": "ready"})
                 return
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=transcript_received outcome=success", turn_id)
             await self.websocket.send_json({"type": "transcript", "text": transcript})
             if self.ielts_exam:
-                await self._handle_ielts_transcript(transcript, expected_exam_state)
+                await self._handle_ielts_transcript(transcript, expected_exam_state, turn_id=turn_id)
                 return
             if not await self._ensure_general_session_active():
                 return
@@ -611,14 +755,26 @@ class RealtimeConnection:
                 "conversation_ending" if self.session.ending_detected else "ready",
             )
         except asyncio.CancelledError:
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=cancelled stage=processing", turn_id)
             logger.info("Conversation turn interrupted")
             raise
         except GeminiProviderError as error:
+            if turn_id:
+                logger.warning("IELTS_TURN_EVENT turn_id=%s event=stt_or_provider_failure stage=processing http_status=%s exception_category=%s", turn_id, error.status_code if error.status_code is not None else "none", type(error).__name__)
             logger.warning("Gemini provider error (%s): %s", error.status_code, error)
             await self._send_error(str(error))
-        except Exception:
-            logger.exception("Failed to process utterance")
+        except Exception as error:
+            if turn_id:
+                logger.error("IELTS_TURN_EVENT turn_id=%s event=processing_failure exception_category=%s", turn_id, type(error).__name__)
+            else:
+                logger.exception("Failed to process utterance")
             await self._send_error("The conversation could not be completed. Please try again.")
+        finally:
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=turn_processing_finished duration_ms=%.2f", turn_id, (time.perf_counter() - stage_started) * 1000)
+            if self.processing_ielts_turn_id == turn_id:
+                self.processing_ielts_turn_id = None
 
     async def _start_ielts_exam(self) -> None:
         assert self.ielts_exam is not None
@@ -685,6 +841,8 @@ class RealtimeConnection:
         self,
         transcript: str,
         expected_state: IELTSState | tuple[IELTSState, int, int, int, int] | None = None,
+        *,
+        turn_id: str | None = None,
     ) -> None:
         assert self.ielts_exam is not None
         async with self.ielts_transition_lock:
@@ -702,15 +860,23 @@ class RealtimeConnection:
             else:
                 prior_state = self.ielts_exam.serialize()
                 try:
+                    prior_exam_state = self.ielts_exam.state.value
+                    persistence_started = time.perf_counter()
                     turn = self.ielts_exam.handle_candidate(transcript, time.time())
                     await self._persist_ielts_answer(transcript)
+                    if turn_id:
+                        logger.info("IELTS_TURN_EVENT turn_id=%s event=answer_persisted duration_ms=%.2f outcome=success prior_state=%s next_state=%s", turn_id, (time.perf_counter() - persistence_started) * 1000, prior_exam_state, self.ielts_exam.state.value)
                 except InvalidExamTransition as error:
                     rejection = str(error)
                     turn = None
-                except Exception:
+                except Exception as error:
                     self.ielts_exam = IELTSExamSession.restore(prior_state)
+                    if turn_id:
+                        logger.error("IELTS_TURN_EVENT turn_id=%s event=answer_persistence_failed exception_category=%s", turn_id, type(error).__name__)
                     raise
         if turn is None:
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=transcript_rejected outcome=rejected", turn_id)
             logger.info("IELTS transition rejected state=%s reason=%s", self.ielts_exam.state, rejection)
             await self.websocket.send_json({"type": "exam_wait", "message": rejection})
             await self.websocket.send_json({"type": "ready"})
@@ -720,7 +886,11 @@ class RealtimeConnection:
             self.part2_preparation_pending = True
         if turn.prompt:
             final_event = "exam_finished" if turn.state.value == "FINISHED" else "ready"
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=examiner_response_started", turn_id)
             await self._send_assistant_response(turn.prompt, final_event)
+            if turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=examiner_response_sent", turn_id)
 
     async def _run_exam_timer(self) -> None:
         while self.ielts_exam and self.ielts_exam.state.value != "FINISHED":
@@ -763,7 +933,11 @@ class RealtimeConnection:
         if (not isinstance(prompt_id, str) or prompt_id != self.active_exam_prompt_id
                 or self.ielts_exam is None):
             return
+        if self.active_exam_turn_id:
+            logger.info("IELTS_TURN_EVENT turn_id=%s event=examiner_playback_acknowledged", self.active_exam_turn_id)
         self.active_exam_prompt_id = None
+        self.active_exam_turn_id = None
+        self.active_exam_prompt_text = None
         final_event = self.active_exam_prompt_event
         self.active_exam_prompt_event = None
         if final_event == "exam_finished":
@@ -786,14 +960,23 @@ class RealtimeConnection:
             await self._send_exam_state(preparation)
         await self.websocket.send_json({"type": "ready"})
 
-    async def _send_assistant_response(self, response_text: str, final_event: str, *, persist: bool = True) -> None:
+    async def _send_assistant_response(
+        self,
+        response_text: str,
+        final_event: str,
+        *,
+        persist: bool = True,
+        prompt_id_override: str | None = None,
+    ) -> None:
         if not await self._ensure_general_session_active():
             return
-        prompt_id = None
+        prompt_id = prompt_id_override
         if self.ielts_exam and final_event in {"ready", "exam_finished"}:
-            prompt_id = uuid4().hex
+            prompt_id = prompt_id or uuid4().hex
             self.active_exam_prompt_id = prompt_id
+            self.active_exam_turn_id = self.processing_ielts_turn_id
             self.active_exam_prompt_event = final_event
+            self.active_exam_prompt_text = response_text
         await self.websocket.send_json({
             "type": "assistant_text", "text": response_text,
             **({"promptId": prompt_id} if prompt_id is not None else {}),
@@ -809,24 +992,48 @@ class RealtimeConnection:
             if prompt_id is None:
                 await self.websocket.send_json({"type": final_event})
             return
-        await asyncio.sleep(self.settings.response_pause_ms / 1000)
+        response_pause_ms = (
+            self.settings.ielts_response_pause_ms
+            if self.ielts_exam is not None
+            else self.settings.response_pause_ms
+        )
+        if response_pause_ms:
+            await asyncio.sleep(response_pause_ms / 1000)
+        if prompt_id is not None and self.ielts_tts is not None:
+            await self._send_ielts_streaming_response(response_text, prompt_id)
+            return
         audio_chunks: list[bytes] = []
         try:
             self.turn_synthesis_started_at = time.perf_counter()
+            tts_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+            if tts_turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=tts_started mode=buffered", tts_turn_id)
             async for chunk in self.ai_provider.synthesize(response_text):
                 self._mark_first_audio()
                 audio_chunks.append(chunk)
-                logger.info("TTS chunk generated bytes=%d", len(chunk))
+                tts_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+                if tts_turn_id:
+                    logger.info("IELTS_TURN_EVENT turn_id=%s event=tts_chunk_generated audio_bytes=%d", tts_turn_id, len(chunk))
+                else:
+                    logger.info("TTS chunk generated bytes=%d", len(chunk))
         except GeminiProviderError as error:
-            logger.warning("Gemini TTS error (%s): %s", error.status_code, error)
+            tts_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+            if tts_turn_id:
+                logger.warning("IELTS_TURN_EVENT turn_id=%s event=tts_failed exception_category=%s http_status=%s", tts_turn_id, type(error).__name__, error.status_code if error.status_code is not None else "none")
+            else:
+                logger.warning("Gemini TTS error (%s): %s", error.status_code, error)
             await self.websocket.send_json({"type": "voice_error", "message": "Gemini voice is unavailable right now."})
             if prompt_id is not None:
                 await self.websocket.send_json({"type": "exam_prompt_fallback", "promptId": prompt_id})
             else:
                 await self.websocket.send_json({"type": final_event})
             return
-        except Exception:
-            logger.exception("Gemini TTS failed")
+        except Exception as error:
+            tts_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+            if tts_turn_id:
+                logger.error("IELTS_TURN_EVENT turn_id=%s event=tts_failed exception_category=%s", tts_turn_id, type(error).__name__)
+            else:
+                logger.exception("Gemini TTS failed")
             await self.websocket.send_json({"type": "voice_error", "message": "Voice playback is unavailable right now."})
             if prompt_id is not None:
                 await self.websocket.send_json({"type": "exam_prompt_fallback", "promptId": prompt_id})
@@ -835,7 +1042,11 @@ class RealtimeConnection:
             return
         audio_size = sum(len(chunk) for chunk in audio_chunks)
         await self._persist_usage("tts", characters=len(response_text))
-        logger.info("Sending assistant audio chunks=%d bytes=%d content_type=audio/wav", len(audio_chunks), audio_size)
+        tts_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+        if tts_turn_id:
+            logger.info("IELTS_TURN_EVENT turn_id=%s event=tts_audio_sending chunks=%d audio_bytes=%d content_type=audio/wav", tts_turn_id, len(audio_chunks), audio_size)
+        else:
+            logger.info("Sending assistant audio chunks=%d bytes=%d content_type=audio/wav", len(audio_chunks), audio_size)
         await self.websocket.send_json({
             "type": "audio_start", "mimeType": "audio/wav", "contentType": "audio/wav",
             **({"promptId": prompt_id} if prompt_id is not None else {}),
@@ -844,9 +1055,105 @@ class RealtimeConnection:
             await self.websocket.send_bytes(chunk)
         self._mark_audio_sent()
         await self.websocket.send_json({"type": "audio_end", **({"promptId": prompt_id} if prompt_id is not None else {})})
+        tts_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+        if tts_turn_id:
+            logger.info("IELTS_TURN_EVENT turn_id=%s event=tts_complete mode=buffered duration_ms=%.2f audio_bytes=%d chunks=%d outcome=success", tts_turn_id, (time.perf_counter() - self.turn_synthesis_started_at) * 1000, audio_size, len(audio_chunks))
         await self._send_latency_report()
         if prompt_id is None:
             await self.websocket.send_json({"type": final_event})
+
+    async def _send_ielts_streaming_response(self, response_text: str, prompt_id: str) -> None:
+        if self.ielts_tts is None or prompt_id != self.active_exam_prompt_id:
+            return
+        async with self.ielts_tts_lock:
+            if prompt_id != self.active_exam_prompt_id:
+                return
+            if self.turn_started_at is None:
+                self._start_latency_turn()
+            self.ielts_audio_stream_sequence += 1
+            stream_id = self.ielts_audio_stream_sequence
+            sequence = 0
+            started = False
+            total_bytes = 0
+            self.turn_synthesis_started_at = time.perf_counter()
+            tts_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+            if tts_turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=tts_started mode=streaming", tts_turn_id)
+            try:
+                async for chunk in self.ielts_tts.stream(response_text):
+                    if prompt_id != self.active_exam_prompt_id:
+                        return
+                    if not started:
+                        self._mark_first_audio()
+                        await self.websocket.send_json({
+                            "type": "audio_start", "mimeType": "audio/pcm;rate=24000",
+                            "contentType": "audio/pcm;rate=24000", "streaming": True,
+                            "streamId": stream_id, "sampleRateHz": 24000, "channels": 1,
+                            "pcmFormat": "s16le", "promptId": prompt_id,
+                        })
+                        started = True
+                    await self.websocket.send_json({
+                        "type": "audio_chunk", "streamId": stream_id,
+                        "sequence": sequence, "promptId": prompt_id,
+                    })
+                    await self.websocket.send_bytes(chunk)
+                    self._mark_audio_chunk_sent()
+                    sequence += 1
+                    total_bytes += len(chunk)
+                self.turn_audio_generation_complete_at = time.perf_counter()
+                if not started or total_bytes == 0:
+                    raise IELTSStreamingTTSError("Gemini TTS returned no playable audio")
+            except asyncio.CancelledError:
+                raise
+            except WebSocketDisconnect:
+                raise
+            except Exception as error:
+                tts_turn_id = self.processing_ielts_turn_id or self.active_exam_turn_id
+                if tts_turn_id:
+                    logger.warning("IELTS_TURN_EVENT turn_id=%s event=tts_failed exception_category=%s", tts_turn_id, type(error).__name__)
+                logger.warning("IELTS streaming TTS failed turn_id=%s prompt=%s error_type=%s", tts_turn_id or "unavailable", prompt_id, type(error).__name__)
+                if started:
+                    try:
+                        await self.websocket.send_json({
+                            "type": "audio_end", "streamId": stream_id,
+                            "chunkCount": sequence, "interrupted": True, "promptId": prompt_id,
+                        })
+                    except Exception:
+                        pass
+                await self.websocket.send_json({
+                    "type": "exam_prompt_audio_error", "promptId": prompt_id,
+                    "message": "Examiner audio could not be played. Retry the audio to continue.",
+                })
+                return
+
+            # The client needs this as soon as all generated PCM has been sent;
+            # it drains queued sources before acknowledging the prompt.
+            await self.websocket.send_json({
+                "type": "audio_end", "streamId": stream_id,
+                "chunkCount": sequence, "promptId": prompt_id,
+            })
+            if tts_turn_id:
+                logger.info("IELTS_TURN_EVENT turn_id=%s event=tts_complete duration_ms=%.2f audio_bytes=%d chunks=%d outcome=success", tts_turn_id, (time.perf_counter() - self.turn_synthesis_started_at) * 1000, total_bytes, sequence)
+            self._schedule_ielts_tts_usage_persistence(response_text, prompt_id)
+            try:
+                await self._send_latency_report()
+            except WebSocketDisconnect:
+                raise
+            except Exception as error:
+                logger.warning("IELTS latency report failed prompt=%s error_type=%s", prompt_id, type(error).__name__)
+
+    def _schedule_ielts_tts_usage_persistence(self, response_text: str, prompt_id: str) -> None:
+        task = asyncio.create_task(self._persist_ielts_tts_usage(response_text, prompt_id))
+        self.ielts_tts_usage_tasks.add(task)
+        task.add_done_callback(self.ielts_tts_usage_tasks.discard)
+
+    async def _persist_ielts_tts_usage(self, response_text: str, prompt_id: str) -> None:
+        try:
+            await self._persist_usage("tts", characters=len(response_text))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("IELTS TTS usage persistence failed prompt=%s error_type=%s", prompt_id, type(error).__name__)
 
     def _start_latency_turn(self) -> None:
         self.turn_started_at = time.perf_counter()
